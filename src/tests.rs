@@ -120,7 +120,11 @@ fn junk_songs_still_play() {
         s.sections = (0..rng.below(5))
             .map(|_| Section { own: (rng.below(3) == 0).then(|| Part { snare: "xx".into(), chords: vec![], ..Part::default() }), role: Role::ALL[rng.below(7)], lyrics: (0..rng.below(18)).map(|_| any(&junk, &mut rng)).collect(),
                 glitches: (0..rng.below(9)).map(|_| Glitch { line: rng.below(6), word: rng.below(4), fx: (0..rng.below(4)).map(|_| Chop::ALL[rng.below(8)].0).collect() }).collect(),
-                chopped: rng.below(3) == 0, chop: rng.below(4) as u32 })
+                chopped: rng.below(3) == 0, chop: rng.below(4) as u32,
+                length: [None, Some(2), Some(16), Some(5)][rng.below(4)],
+                beats: (0..rng.below(80)).map(|_| "srvgtxfudcnm.?"[..].chars().nth(rng.below(14)).unwrap()).collect(),
+                sounds: (0..rng.below(80)).map(|_| "bizpngwsuf...."[..].chars().nth(rng.below(14)).unwrap()).collect(),
+                spare_vocals: rng.below(2) == 0 })
             .collect();
         s.sanitize();
         let r = synth::render(&s).unwrap_or_else(|e| panic!("round {round}: {e}\n{}", s.to_json()));
@@ -128,4 +132,78 @@ fn junk_songs_still_play() {
         assert!(midi::write(&s, &r.score).starts_with(b"MThd"));
         assert_eq!(Song::load(&s.to_json()).unwrap(), s);
     }
+}
+
+#[test]
+fn kits_and_sounds_are_all_different() {
+    let sig = |s: &Song, lane: usize| synth::render(s).unwrap().stems[lane].iter().step_by(97).copied().collect::<Vec<_>>();
+    for (lane, all) in [(1, KITS), (2, BASSES), (3, CHORDS), (4, LEADS)] {
+        let mut seen: Vec<Vec<i16>> = Vec::new();
+        for name in all {
+            let mut s = Song::demo();
+            s.sections.truncate(3);
+            *[&mut s.sounds.drums, &mut s.sounds.bass, &mut s.sounds.chords, &mut s.sounds.lead][lane - 1] = name.to_string();
+            let x = sig(&s, lane);
+            assert!(x.iter().any(|v| v.abs() > 1000), "{name} is silent");
+            assert!(!seen.contains(&x), "{name} sounds like another one");
+            seen.push(x);
+        }
+    }
+}
+
+#[test]
+fn reused_stems_match_fresh_ones() {
+    let mut s = Song::demo();
+    let mut last = synth::render(&s).unwrap();
+    let edits: [fn(&mut Song); 9] = [
+        |s| s.parts[1].kick = "x.3.4...x.......".into(),
+        |s| s.sounds.lead = "hyper".into(),
+        |s| s.vocal.bits = 3,
+        |s| s.key = "D".into(),
+        |s| s.sections[2].beats = "...s..t.".into(),
+        |s| s.sections[5].sounds = "b...z...p...u...".into(),
+        |s| s.sections[2].spare_vocals = true,
+        |s| s.sections[1].length = Some(4),
+        |s| s.bpm = 140,
+    ];
+    for (i, f) in edits.iter().enumerate() {
+        f(&mut s);
+        s.sanitize();
+        let fresh = synth::render(&s).unwrap();
+        last = synth::render_from(&s, Some(&last)).unwrap();
+        assert!(last.stems == fresh.stems, "edit {i}");
+    }
+}
+
+#[test]
+fn glitch_track_stays_on_its_beats() {
+    let plain = synth::render(&Song::demo()).unwrap();
+    for (c, _, name, _) in crate::fx::BEATS {
+        let mut s = Song::demo();
+        // the third beat of the first chorus: bar 12, beat 3
+        s.sections[2].beats = format!("..{c}");
+        s.sanitize();
+        let r = synth::render(&s).unwrap();
+        let (from, to) = ((200.0 * r.step) as usize * 2, (204.0 * r.step) as usize * 2);
+        for lane in 0..5 {
+            let (a, b) = (&plain.stems[lane], &r.stems[lane]);
+            assert!(a[..from] == b[..from] && a[to + 4..] == b[to + 4..], "{name} leaked");
+        }
+        assert!(plain.stems[1][from..to] != r.stems[1][from..to], "{name} does nothing");
+    }
+}
+
+#[test]
+fn glitchify_respects_locks_and_repeats() {
+    let mut a = Song::demo();
+    a.locks = [true, true, false, false, false];
+    let before = a.clone();
+    a.glitchify(5);
+    assert!(a.parts == before.parts && a.sections.iter().all(|s| s.glitches.is_empty() && !s.beats.is_empty()));
+    let (mut b, mut c) = (Song::demo(), Song::demo());
+    b.glitchify(5);
+    c.glitchify(5);
+    assert_eq!(b, c);
+    c.glitchify(6);
+    assert_ne!(b, c);
 }

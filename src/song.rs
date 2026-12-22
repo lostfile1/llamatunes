@@ -17,10 +17,13 @@ pub const SCALES: &[(&str, [i32; 7])] = &[
     ("harmonic minor", [0, 2, 3, 5, 7, 8, 11]),
 ];
 
-pub const KITS: &[&str] = &["punchy", "808", "breaks", "gabber", "chip"];
-pub const BASSES: &[&str] = &["saw", "square", "sub", "acid", "reese"];
-pub const CHORDS: &[&str] = &["pad", "stab", "supersaw", "organ", "arp"];
-pub const LEADS: &[&str] = &["square", "saw", "bell", "chip", "scream"];
+pub const KITS: &[&str] = &[
+    "punchy", "808", "909", "trap", "electro", "garage", "breaks", "jungle", "acoustic", "lofi", "gabber", "industrial",
+    "chip",
+];
+pub const BASSES: &[&str] = &["saw", "square", "sub", "acid", "reese", "wobble", "fuzz"];
+pub const CHORDS: &[&str] = &["pad", "stab", "supersaw", "organ", "arp", "crystal"];
+pub const LEADS: &[&str] = &["square", "saw", "bell", "chip", "scream", "hyper"];
 pub const VOICES: &[&str] = &["zack", "robot", "elf", "giant", "granny", "alien"];
 pub const DELIVERIES: &[&str] = &["melodic", "chant"];
 
@@ -197,7 +200,7 @@ impl Part {
             self.melody = Part::default().melody;
         }
         for d in [&mut self.kick, &mut self.snare, &mut self.hat] {
-            *d = steps(&d.replace('X', "x"), |c| c == 'x');
+            *d = steps(&d.replace('X', "x"), |c| "x234".contains(c));
         }
         for t in [&mut self.bass, &mut self.lead] {
             *t = steps(t, |c| ('1'..='9').contains(&c));
@@ -222,7 +225,21 @@ pub struct Section {
     /// Which chop pattern; 0 is the plain one, anything else is a dice roll.
     #[serde(default)]
     pub chop: u32,
+    /// Length in bars, if not the usual one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<usize>,
+    /// The glitch track: one letter per beat, from `fx::BEATS`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub beats: String,
+    /// Keep the glitch track off the vocals.
+    #[serde(default)]
+    pub spare_vocals: bool,
+    /// Sound effects: one letter per beat, from `fx::SOUNDS`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sounds: String,
 }
+
+pub const LENGTHS: [usize; 4] = [2, 4, 8, 16];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -235,11 +252,17 @@ pub enum Chop {
     Down,
     Tape,
     Crush,
+    Freeze,
+    Scratch,
+    Ring,
+    Echo,
+    /// Only on the glitch track.
+    Mute,
 }
 
 impl Chop {
     /// (effect, name, what it does)
-    pub const ALL: [(Chop, &'static str, &'static str); 8] = [
+    pub const ALL: [(Chop, &'static str, &'static str); 12] = [
         (Chop::Stutter, "Stutter", "Repeat the start of the word"),
         (Chop::Roll, "Roll", "Repeat it faster and faster"),
         (Chop::Reverse, "Reverse", "Play it backwards"),
@@ -248,6 +271,10 @@ impl Chop {
         (Chop::Down, "Octave down", "Drop an octave"),
         (Chop::Tape, "Tape stop", "Slow to a halt"),
         (Chop::Crush, "Crush", "Wreck it"),
+        (Chop::Freeze, "Freeze", "Hold one instant as a buzz"),
+        (Chop::Scratch, "Scratch", "Rub it back and forth"),
+        (Chop::Ring, "Ring", "Turn it metallic"),
+        (Chop::Echo, "Echo", "Throw it into the distance"),
     ];
 
     pub fn name(self) -> &'static str {
@@ -265,11 +292,11 @@ pub struct Glitch {
 
 impl Section {
     pub fn new(role: Role) -> Section {
-        Section { role, lyrics: Vec::new(), own: None, glitches: Vec::new(), chopped: false, chop: 0 }
+        Section { role, lyrics: Vec::new(), own: None, glitches: Vec::new(), chopped: false, chop: 0, length: None, beats: String::new(), spare_vocals: false, sounds: String::new() }
     }
 
     pub fn bars(&self) -> usize {
-        self.role.bars()
+        self.length.unwrap_or(self.role.bars())
     }
 
     pub fn has_words(&self) -> bool {
@@ -434,6 +461,16 @@ fn steps(s: &str, ok: impl Fn(char) -> bool) -> String {
     v.into_iter().collect()
 }
 
+/// A beat track cut or padded to `n` beats. An empty one is stored as nothing.
+pub fn fit(track: &str, n: usize, known: &str) -> String {
+    let mut v: Vec<char> = track.chars().take(n).map(|c| if known.contains(c) { c } else { '.' }).collect();
+    if v.iter().all(|c| *c == '.') {
+        return String::new();
+    }
+    v.resize(n, '.');
+    v.into_iter().collect()
+}
+
 fn hits(s: &str) -> usize {
     s.chars().filter(|c| *c != '.').count()
 }
@@ -478,7 +515,16 @@ impl Song {
             let counts: Vec<usize> = s.lyrics.iter().map(|l| l.split_whitespace().count()).collect();
             s.glitches.retain(|g| counts.get(g.line).is_some_and(|n| g.word < *n) && !g.fx.is_empty());
             for g in &mut s.glitches {
-                g.fx.truncate(8);
+                g.fx.truncate(12);
+                g.fx.retain(|c| *c != Chop::Mute);
+            }
+            s.length = s.length.filter(|n| LENGTHS.contains(n) && *n != s.role.bars());
+            let n = s.bars() * 4;
+            for (track, known) in [
+                (&mut s.beats, crate::fx::BEATS.iter().map(|b| b.0).collect::<String>()),
+                (&mut s.sounds, crate::fx::SOUNDS.iter().map(|b| b.0).collect::<String>()),
+            ] {
+                *track = fit(track, n, &known);
             }
         }
     }
@@ -530,8 +576,8 @@ impl Song {
             for word in 0..n {
                 let odds = if word + 1 == n { 0.6 } else { 0.18 };
                 if rng.next() < odds {
-                    let mut fx = vec![Chop::ALL[rng.below(8)].0];
-                    let second = Chop::ALL[rng.below(8)].0;
+                    let mut fx = vec![Chop::ALL[rng.below(Chop::ALL.len())].0];
+                    let second = Chop::ALL[rng.below(Chop::ALL.len())].0;
                     // up and down cancel out
                     let clash = [Chop::Up, Chop::Down];
                     if rng.next() < 0.25 && second != fx[0] && !(clash.contains(&fx[0]) && clash.contains(&second)) {

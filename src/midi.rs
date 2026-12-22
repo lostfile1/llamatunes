@@ -80,7 +80,11 @@ pub fn write(song: &Song, sc: &Score) -> Vec<u8> {
             Drum::Crash => 49,
             Drum::Riser => continue,
         };
-        note(&mut d, 9, h.at, 1, key, h.vel);
+        // rolls land between steps
+        let t = h.at * TICK + (h.off * TICK as f32) as usize;
+        let (k, v) = (key as u8, (h.vel * 110.0).clamp(1.0, 127.0) as u8);
+        d.push((t, 2, vec![0x99, k, v]));
+        d.push((t + TICK / 4 - 1, 0, vec![0x89, k, 0]));
     }
     tracks.push(track(d));
 
