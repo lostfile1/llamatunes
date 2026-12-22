@@ -3,6 +3,7 @@
 //! llama.cpp enforces token by token, so even a small model can't go off
 //! the rails. Any other server with an OpenAI-style API works too.
 
+use crate::edit::{advice, refuse_silence, right_way, Plan, FIELDS, SOUNDS};
 use crate::song::*;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
@@ -337,44 +338,62 @@ kick x..x......xx...., snare ....x..x.x..x..x
 
 Fit every choice to the request. Make the verse, chorus and bridge clearly different from each other.";
 
-fn band_schema(length: usize) -> Value {
-    let drum = json!({"type": "string", "pattern": "^[x.]{16}$"});
-    let tune = json!({"type": "string", "pattern": "^[1-9.]{16}$"});
+fn one_of(v: &[&str]) -> Value {
+    json!({"type": "string", "enum": v})
+}
+
+fn object(props: serde_json::Map<String, Value>) -> Value {
+    let names: Vec<String> = props.keys().cloned().collect();
+    json!({"type": "object", "properties": props, "required": names, "additionalProperties": false})
+}
+
+/// What the model may write for one blank in the form.
+fn blank(name: &str) -> Value {
     let degrees = |n: usize, max: i32| {
         json!({"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": max}, "minItems": n, "maxItems": n})
     };
-    let part = json!({
-        "type": "object",
-        "properties": {
-            "chords": degrees(4, 7),
-            "melody": degrees(8, 9),
-            "kick": drum, "snare": drum, "hat": drum, "bass": tune, "lead": tune,
-        },
-        "required": ["chords", "melody", "kick", "snare", "hat", "bass", "lead"],
-        "additionalProperties": false,
-    });
-    let one_of = |v: Vec<&str>| json!({"type": "string", "enum": v});
-    json!({
-        "type": "object",
-        "properties": {
-            "title": {"type": "string", "pattern": "^[A-Za-z][A-Za-z' ]{2,30}$"},
-            "form": one_of(FORMS[length].1.to_vec()),
-            "bpm": {"type": "integer", "minimum": 70, "maximum": 190},
-            "key": one_of(KEYS.to_vec()),
-            "scale": one_of(SCALES.iter().map(|s| s.0).collect()),
-            "drums": one_of(KITS.to_vec()),
-            "bass": one_of(BASSES.to_vec()),
-            "chords": one_of(CHORDS.to_vec()),
-            "lead": one_of(LEADS.to_vec()),
-            "grit": {"type": "integer", "minimum": 0, "maximum": 10},
-            "voice": one_of(VOICES.to_vec()),
-            "delivery": one_of(DELIVERIES.to_vec()),
-            "verse": part, "chorus": part, "bridge": part,
-        },
-        "required": ["title", "form", "bpm", "key", "scale", "drums", "bass", "chords", "lead", "grit", "voice",
-                     "delivery", "verse", "chorus", "bridge"],
-        "additionalProperties": false,
-    })
+    match name {
+        "bpm" => json!({"type": "integer", "minimum": 70, "maximum": 190}),
+        "grit" => json!({"type": "integer", "minimum": 0, "maximum": 10}),
+        "key" => one_of(&KEYS),
+        "scale" => one_of(&SCALES.iter().map(|s| s.0).collect::<Vec<_>>()),
+        "delivery" => one_of(DELIVERIES),
+        "chords" => degrees(4, 7),
+        "melody" => degrees(8, 9),
+        "kick" | "snare" | "hat" => json!({"type": "string", "pattern": "^[x.]{16}$"}),
+        _ => json!({"type": "string", "pattern": "^[1-9.]{16}$"}),
+    }
+}
+
+fn pattern_schema(fields: &[&str]) -> Value {
+    object(fields.iter().map(|f| (f.to_string(), blank(f))).collect())
+}
+
+/// The whole form, or without a `length` only the music, minus the lanes to `keep`.
+fn band_schema(length: Option<usize>, keep: [bool; 5]) -> Value {
+    let mut props = serde_json::Map::new();
+    if let Some(n) = length {
+        props.insert("title".into(), json!({"type": "string", "pattern": "^[A-Za-z][A-Za-z' ]{2,30}$"}));
+        props.insert("form".into(), one_of(FORMS[n].1));
+    }
+    if !keep.contains(&true) {
+        for name in ["bpm", "key", "scale", "grit"] {
+            props.insert(name.into(), blank(name));
+        }
+    }
+    for (k, (name, options)) in SOUNDS.iter().enumerate() {
+        if !keep[k] {
+            props.insert(name.to_string(), one_of(options));
+        }
+    }
+    if !keep[0] {
+        props.insert("delivery".into(), blank("delivery"));
+    }
+    let fields: Vec<&str> = FIELDS.iter().filter(|f| !keep[f.1]).map(|f| f.0).collect();
+    for name in PART_NAMES {
+        props.insert(name.into(), pattern_schema(&fields));
+    }
+    object(props)
 }
 
 /// Read a model's form into a song, keeping `old` for anything missing.
@@ -408,13 +427,13 @@ fn read_band(v: &Value, old: &Song) -> Song {
         .collect();
     if let Some(form) = v["form"].as_str() {
         s.sections =
-            form.split_whitespace().filter_map(Role::parse).map(|role| Section { role, lyrics: Vec::new() }).collect();
+            form.split_whitespace().filter_map(Role::parse).map(Section::new).collect();
     }
     if !s.sections.iter().any(|x| x.role == Role::Chorus) {
         s.sections = FORMS[1].1[0]
             .split_whitespace()
             .filter_map(Role::parse)
-            .map(|role| Section { role, lyrics: Vec::new() })
+            .map(Section::new)
             .collect();
     }
     s.sanitize();
@@ -430,9 +449,118 @@ fn request(prompt: &str, style: &str) -> String {
 /// Write everything but the words.
 pub fn write_band(ask: &mut Ask, prompt: &str, style: &str, length: usize, seed: u64) -> Result<Song, String> {
     let user = format!("{}\n\nFill in the form for this song.", request(prompt, style));
-    let v = chat(ask, BAND, &user, &band_schema(length.min(2)), 0.8, seed)?;
+    let v = chat(ask, BAND, &user, &band_schema(Some(length.min(2)), [false; 5]), 0.8, seed)?;
     let blank = Song { prompt: prompt.trim().to_string(), seed, ..Song::default() };
     Ok(read_band(&v, &blank))
+}
+
+/// Write new music for a song that exists, leaving the lanes in `keep` alone.
+/// The model is shown what stays, so the new parts can fit around it.
+pub fn rewrite_band(ask: &mut Ask, song: &Song, keep: [bool; 5], style: &str, seed: u64) -> Result<Song, String> {
+    let mut user = format!("{}\nTitle: {}\n", request(&song.prompt, style), song.title);
+    if keep.contains(&true) {
+        let fields: Vec<&str> = FIELDS.iter().filter(|f| keep[f.1]).map(|f| f.0).collect();
+        user += &format!("\nThe song is {} bpm in {} {}. These parts are finished and stay as they are:\n", song.bpm, song.key, song.scale);
+        for (name, p) in PART_NAMES.iter().zip(&song.parts) {
+            let kept: serde_json::Map<String, Value> = fields.iter().map(|f| (f.to_string(), p.field(f))).collect();
+            user += &format!("{name}: {}\n", Value::Object(kept));
+        }
+        let new: Vec<String> = (0..5).filter(|k| !keep[*k]).map(|k| LANES[k].to_lowercase()).collect();
+        user += &format!("\nFill in the form with a fresh idea for the {}. Make it fit the finished parts.", new.join(", "));
+    } else {
+        user += "\nFill in the form for this song.";
+    }
+    let v = chat(ask, BAND, &user, &band_schema(None, keep), 0.9, seed)?;
+    // blanks that weren't asked for keep their old values here, and are ignored later anyway
+    let mut new = song.clone();
+    new.seed = seed;
+    let mut got = read_band(&v, &new);
+    got.sections = song.sections.clone();
+    Ok(got)
+}
+
+// ---------------------------------------------------------------- changes in plain words
+
+const CHANGE: &str = "You edit a song by filling in a form. You are shown the current values and a request. \
+Write new values that do what the request asks, clearly enough to hear. Where the request doesn't ask for a change, \
+stay close to the current values.
+
+How the form works:
+- Patterns are 16 characters, one bar of sixteenth notes. In drum patterns x is a hit and . is silence. \
+Characters 1, 5, 9 and 13 are the main beats.
+- Bass digits are scale degrees counted from the chord root: 1 root, 3 third, 5 fifth, 8 octave. . is silence.
+- Lead digits are scale degrees of the key, 1 to 9. . is silence.
+- Chords are four scale degrees from 1 to 7, one per bar.
+- Melody is 8 scale degrees from 1 to 9 that the singer follows. Higher numbers are higher notes.
+- grit is distortion, from 0 clean to 10 destroyed.
+- Lyrics are short original lines of 5 to 9 syllables in plain English. Line 2 rhymes with line 4.";
+
+/// Carry out a typed request. Returns the changed song.
+pub fn change(ask: &mut Ask, song: &Song, plan: &Plan, text: &str, seed: u64) -> Result<Song, String> {
+    let done = |reply: Value| {
+        let mut reply = reply;
+        refuse_silence(text, &mut reply);
+        let mut s = song.clone();
+        s.apply(plan, &reply);
+        s
+    };
+    if !plan.needs_model() {
+        return Ok(done(Value::Null));
+    }
+    let mut props = serde_json::Map::new();
+    let mut now = serde_json::Map::new();
+    for name in &plan.settings {
+        props.insert(name.to_string(), blank(name));
+        now.insert(name.to_string(), match *name {
+            "bpm" => json!(song.bpm),
+            "grit" => json!(song.sounds.grit),
+            "key" => json!(song.key),
+            _ => json!(song.scale),
+        });
+    }
+    let s = &song.sounds;
+    let current = [&song.vocal.voice, &s.drums, &s.bass, &s.chords, &s.lead];
+    for k in &plan.sounds {
+        props.insert(SOUNDS[*k].0.into(), one_of(SOUNDS[*k].1));
+        now.insert(SOUNDS[*k].0.into(), json!(current[*k]));
+    }
+    if !plan.fields.is_empty() {
+        let each = plan.places.iter().map(|(key, _)| (key.clone(), pattern_schema(&plan.fields))).collect();
+        props.insert("patterns".into(), object(each));
+        let each: serde_json::Map<String, Value> =
+            plan.places.iter().map(|(key, p)| (key.clone(), song.current(p, &plan.fields))).collect();
+        now.insert("patterns".into(), Value::Object(each));
+    }
+    if plan.words {
+        let (mut shape, mut old) = (serde_json::Map::new(), serde_json::Map::new());
+        for i in plan.lyric_sections(song) {
+            let lines: Vec<&String> = song.sections[i].lyrics.iter().filter(|l| !l.trim().is_empty()).collect();
+            let count = if lines.is_empty() { 4 } else { lines.len().min(8) };
+            shape.insert(format!("section{}", i + 1), line_schema(count));
+            old.insert(format!("section{}", i + 1), json!({"is": song.sections[i].role.name(), "lines": lines}));
+        }
+        props.insert("words".into(), object(shape));
+        now.insert("words".into(), Value::Object(old));
+    }
+    let schema = object(props);
+    let mut user = format!(
+        "The song is \"{}\", {} bpm in {} {}.\nCurrent values:\n{}\n\nRequest: {}\n{}",
+        song.title,
+        song.bpm,
+        song.key,
+        song.scale,
+        Value::Object(now),
+        text.trim(),
+        advice(text)
+    );
+    let first = done(chat(ask, CHANGE, &user, &schema, 0.7, seed)?);
+    if right_way(text, song, &first, plan) {
+        return Ok(first);
+    }
+    // one more go, saying what was wrong
+    user += "\nYour last answer didn't do what the request asks. Make a bigger, more obvious change.";
+    let second = done(chat(ask, CHANGE, &user, &schema, 1.0, seed + 1)?);
+    Ok(if right_way(text, song, &second, plan) || first == *song { second } else { first })
 }
 
 // ---------------------------------------------------------------- the words
@@ -454,7 +582,7 @@ fn line_schema(lines: usize) -> Value {
     })
 }
 
-fn read_lines(v: &Value) -> Vec<String> {
+pub fn read_lines(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
             a.iter()

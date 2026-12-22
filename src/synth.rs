@@ -2,7 +2,7 @@
 //! all made from scratch here except the voice, which is Zack.
 
 use crate::arrange::{arrange, Drum, Hit, Line, Note, Rng, Score};
-use crate::song::Song;
+use crate::song::{Chop, Song};
 use std::f32::consts::{PI, TAU};
 use zack::Zack;
 
@@ -622,6 +622,76 @@ pub fn markup(line: &Line, harmony: bool) -> String {
     out.trim_end().to_string()
 }
 
+/// Word effects, on a sung line's audio. None of them changes the length, so
+/// the line stays in time.
+fn glitch(audio: &mut [i16], line: &Line, step: f64) {
+    for g in &line.glitches {
+        let from = (((g.at - line.at) as f64 * step) as usize).min(audio.len());
+        let to = (from + (g.len as f64 * step) as usize).min(audio.len());
+        let s = &mut audio[from..to];
+        let n = s.len();
+        if n < 200 {
+            continue;
+        }
+        // short fades where slices meet, so they don't click
+        let edge = |i: usize, len: usize| (i.min(len.saturating_sub(i + 1)) as f32 / 60.0).min(1.0);
+        let step = step as usize;
+        for fx in [Chop::Tape, Chop::Reverse, Chop::Stutter, Chop::Roll, Chop::Gate, Chop::Crush] {
+            if !g.fx.contains(&fx) {
+                continue;
+            }
+            let was = s.to_vec();
+            match fx {
+                Chop::Tape => {
+                    for (i, x) in s.iter_mut().enumerate() {
+                        // speed falls from normal to nothing
+                        let t = i as f32 / n as f32;
+                        let p = i as f32 * (1.0 - 0.5 * t);
+                        let k = (p as usize).min(n - 2);
+                        let a = was[k] as f32 + (was[k + 1] as f32 - was[k] as f32) * (p - k as f32);
+                        *x = (a * (1.0 - t * t * t)) as i16;
+                    }
+                }
+                Chop::Reverse => {
+                    s.reverse();
+                    for (i, x) in s.iter_mut().enumerate() {
+                        *x = (*x as f32 * edge(i, n)) as i16;
+                    }
+                }
+                Chop::Stutter | Chop::Roll => {
+                    let mut at = 0;
+                    let mut count = 0;
+                    while at < n {
+                        // short words need short slices to be heard repeating
+                        let whole = step.min(n / 3).max(64);
+                        let slice = if fx == Chop::Roll { (whole >> (count / 2).min(2)).max(64) } else { whole };
+                        let len = slice.min(n - at);
+                        for i in 0..len {
+                            s[at + i] = (was[i] as f32 * if at == 0 && i < 60 { 1.0 } else { edge(i, len) }) as i16;
+                        }
+                        at += len;
+                        count += 1;
+                    }
+                }
+                Chop::Gate => {
+                    let slice = (step / 2).min(n / 4).max(64);
+                    for (i, x) in s.iter_mut().enumerate() {
+                        *x = if i / slice % 2 == 1 { 0 } else { (*x as f32 * edge(i % slice, slice)) as i16 };
+                    }
+                }
+                Chop::Crush => {
+                    let peak = was.iter().map(|x| x.unsigned_abs()).max().unwrap_or(1).max(1) as f32;
+                    for (i, x) in s.iter_mut().enumerate() {
+                        let v = was[i - i % 9] as f32 / peak;
+                        *x = ((v * 1.5).round() / 1.5 * peak * 0.8) as i16;
+                    }
+                }
+                Chop::Up | Chop::Down => {}
+            }
+        }
+    }
+}
+
 fn singer(song: &Song) -> Zack {
     let mut z = Zack::new();
     if let Some(v) = zack::voice_preset(&song.vocal.voice) {
@@ -652,9 +722,11 @@ fn vocals(song: &Song, lines: &[Line], n: usize, step: f64) -> Result<Bus, Strin
             let fx = zack::Fx { stutter: Some((0.25, 1.0)), ..Default::default() };
             zack::fx::apply(&mut main[from..], &fx, RATE, song.bpm as f32);
         }
+        glitch(&mut main, line, step);
         place(&mut bus, &main, at, 1.0, 0.0);
         if line.harmony {
-            let high = z.say(&markup(line, true))?;
+            let mut high = z.say(&markup(line, true))?;
+            glitch(&mut high, line, step);
             place(&mut bus, &high, at + 350, 0.38, -0.75);
             place(&mut bus, &main, at + 800, 0.3, 0.75);
         }

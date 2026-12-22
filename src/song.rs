@@ -2,6 +2,7 @@
 //! JSON on disk, and `sanitize` makes any version of it safe to render.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const STEPS: usize = 16;
 
@@ -138,16 +139,182 @@ impl Default for Part {
     }
 }
 
+impl Part {
+    /// A field by name, as the model writes it.
+    pub fn field(&self, name: &str) -> Value {
+        match name {
+            "chords" => Value::from(self.chords.clone()),
+            "melody" => Value::from(self.melody.clone()),
+            "kick" => Value::from(self.kick.as_str()),
+            "snare" => Value::from(self.snare.as_str()),
+            "hat" => Value::from(self.hat.as_str()),
+            "bass" => Value::from(self.bass.as_str()),
+            "lead" => Value::from(self.lead.as_str()),
+            _ => Value::Null,
+        }
+    }
+
+    /// Set a field by name. Values of the wrong type are ignored.
+    pub fn set_field(&mut self, name: &str, v: &Value) {
+        let numbers = |into: &mut Vec<i32>| {
+            if let Some(a) = v.as_array() {
+                *into = a.iter().filter_map(Value::as_i64).map(|n| n.clamp(-99, 99) as i32).collect();
+            }
+        };
+        let text = |into: &mut String| {
+            if let Some(s) = v.as_str() {
+                *into = s.to_string();
+            }
+        };
+        match name {
+            "chords" => numbers(&mut self.chords),
+            "melody" => numbers(&mut self.melody),
+            "kick" => text(&mut self.kick),
+            "snare" => text(&mut self.snare),
+            "hat" => text(&mut self.hat),
+            "bass" => text(&mut self.bass),
+            "lead" => text(&mut self.lead),
+            _ => {}
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.chords.truncate(4);
+        for c in &mut self.chords {
+            *c = (*c).clamp(1, 7);
+        }
+        if self.chords.is_empty() {
+            self.chords.push(1);
+        }
+        for i in 0..4 - self.chords.len() {
+            self.chords.push(self.chords[i]);
+        }
+        self.melody.truncate(16);
+        for m in &mut self.melody {
+            *m = (*m).clamp(-3, 12);
+        }
+        if self.melody.is_empty() {
+            self.melody = Part::default().melody;
+        }
+        for d in [&mut self.kick, &mut self.snare, &mut self.hat] {
+            *d = steps(&d.replace('X', "x"), |c| c == 'x');
+        }
+        for t in [&mut self.bass, &mut self.lead] {
+            *t = steps(t, |c| ('1'..='9').contains(&c));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Section {
     pub role: Role,
     #[serde(default)]
     pub lyrics: Vec<String>,
+    /// This section's own pattern. Without one it plays the shared one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<Part>,
+    /// Effects on single words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub glitches: Vec<Glitch>,
+    /// Chop the words up like a sampler instead of singing them.
+    #[serde(default)]
+    pub chopped: bool,
+    /// Which chop pattern; 0 is the plain one, anything else is a dice roll.
+    #[serde(default)]
+    pub chop: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Chop {
+    Stutter,
+    Roll,
+    Reverse,
+    Gate,
+    Up,
+    Down,
+    Tape,
+    Crush,
+}
+
+impl Chop {
+    /// (effect, name, what it does)
+    pub const ALL: [(Chop, &'static str, &'static str); 8] = [
+        (Chop::Stutter, "Stutter", "Repeat the start of the word"),
+        (Chop::Roll, "Roll", "Repeat it faster and faster"),
+        (Chop::Reverse, "Reverse", "Play it backwards"),
+        (Chop::Gate, "Gate", "Cut it into slices"),
+        (Chop::Up, "Octave up", "Jump up an octave"),
+        (Chop::Down, "Octave down", "Drop an octave"),
+        (Chop::Tape, "Tape stop", "Slow to a halt"),
+        (Chop::Crush, "Crush", "Wreck it"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Chop::ALL.iter().find(|c| c.0 == self).map_or("", |c| c.1)
+    }
+}
+
+/// Effects on one word, found by its place in the lyrics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Glitch {
+    pub line: usize,
+    pub word: usize,
+    pub fx: Vec<Chop>,
 }
 
 impl Section {
+    pub fn new(role: Role) -> Section {
+        Section { role, lyrics: Vec::new(), own: None, glitches: Vec::new(), chopped: false, chop: 0 }
+    }
+
     pub fn bars(&self) -> usize {
         self.role.bars()
+    }
+
+    pub fn has_words(&self) -> bool {
+        self.lyrics.iter().any(|l| !l.trim().is_empty())
+    }
+
+    /// A drop with no words of its own chops up the title.
+    pub fn is_chopped(&self) -> bool {
+        self.chopped || (self.role == Role::Drop && !self.has_words())
+    }
+
+    pub fn fx(&self, line: usize, word: usize) -> &[Chop] {
+        self.glitches.iter().find(|g| g.line == line && g.word == word).map_or(&[], |g| &g.fx)
+    }
+
+    pub fn set_fx(&mut self, line: usize, word: usize, fx: Vec<Chop>) {
+        self.glitches.retain(|g| g.line != line || g.word != word);
+        if !fx.is_empty() {
+            self.glitches.push(Glitch { line, word, fx });
+        }
+    }
+
+    /// Change the words, and keep each effect on the word it was on.
+    fn reword(&mut self, lines: Vec<String>) {
+        let words = |l: &str| l.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+        let old = std::mem::replace(&mut self.lyrics, lines);
+        for g in std::mem::take(&mut self.glitches) {
+            let Some(before) = old.get(g.line) else { continue };
+            // the line may have moved
+            let line = match self.lyrics.iter().position(|l| l == before) {
+                Some(_) if self.lyrics.get(g.line) == Some(before) => g.line,
+                Some(n) => n,
+                None => g.line,
+            };
+            let Some(after) = self.lyrics.get(line) else { continue };
+            let (a, b) = (words(before), words(after));
+            let word = if a.len() == b.len() {
+                Some(g.word) // same count: a word was fixed or swapped in place
+            } else {
+                a.get(g.word).and_then(|w| (0..b.len()).filter(|i| b[*i] == *w).min_by_key(|i| i.abs_diff(g.word)))
+            };
+            if let Some(word) = word.filter(|w| *w < b.len()) {
+                self.set_fx(line, word, g.fx);
+            }
+        }
     }
 }
 
@@ -231,6 +398,8 @@ pub struct Song {
     pub parts: Vec<Part>,
     pub sections: Vec<Section>,
     pub mix: Mix,
+    /// Lanes the AI must leave alone, in `LANES` order.
+    pub locks: [bool; 5],
     /// Fixes every choice the arranger makes, so a song always sounds the same.
     pub seed: u64,
 }
@@ -248,6 +417,7 @@ impl Default for Song {
             parts: vec![Part::default(); 3],
             sections: Vec::new(),
             mix: Mix::default(),
+            locks: [false; 5],
             seed: 1,
         }
     }
@@ -291,38 +461,24 @@ impl Song {
         self.vocal.octave = self.vocal.octave.clamp(-2, 2);
         self.parts.resize(3, Part::default());
         for p in &mut self.parts {
-            p.chords.truncate(4);
-            for c in &mut p.chords {
-                *c = (*c).clamp(1, 7);
-            }
-            if p.chords.is_empty() {
-                p.chords.push(1);
-            }
-            for i in 0..4 - p.chords.len().min(4) {
-                p.chords.push(p.chords[i]);
-            }
-            p.melody.truncate(16);
-            for m in &mut p.melody {
-                *m = (*m).clamp(-3, 12);
-            }
-            if p.melody.is_empty() {
-                p.melody = Part::default().melody;
-            }
-            for d in [&mut p.kick, &mut p.snare, &mut p.hat] {
-                *d = steps(&d.replace('X', "x"), |c| c == 'x');
-            }
-            for t in [&mut p.bass, &mut p.lead] {
-                *t = steps(t, |c| ('1'..='9').contains(&c));
-            }
+            p.sanitize();
         }
         for v in &mut self.mix.volume {
             *v = if v.is_finite() { v.clamp(0.0, 1.5) } else { 1.0 };
         }
         self.sections.truncate(40);
         for s in &mut self.sections {
+            if let Some(p) = &mut s.own {
+                p.sanitize();
+            }
             s.lyrics.truncate(16);
             for l in &mut s.lyrics {
                 *l = one_line(l).chars().take(160).collect();
+            }
+            let counts: Vec<usize> = s.lyrics.iter().map(|l| l.split_whitespace().count()).collect();
+            s.glitches.retain(|g| counts.get(g.line).is_some_and(|n| g.word < *n) && !g.fx.is_empty());
+            for g in &mut s.glitches {
+                g.fx.truncate(8);
             }
         }
     }
@@ -344,6 +500,61 @@ impl Song {
             }
             if hits(&p.hat) == 0 {
                 p.hat = d.hat.clone();
+            }
+        }
+    }
+
+    /// The pattern a section plays: its own, or the one it shares.
+    pub fn part_of(&self, section: usize) -> &Part {
+        let s = &self.sections[section];
+        s.own.as_ref().unwrap_or(&self.parts[s.role.part()])
+    }
+
+    /// Choruses share their word effects too.
+    pub fn with_same_words(&mut self, index: usize, f: impl Fn(&mut Section)) {
+        let Some(role) = self.sections.get(index).map(|s| s.role) else { return };
+        for (i, s) in self.sections.iter_mut().enumerate() {
+            if i == index || (role == Role::Chorus && s.role == Role::Chorus) {
+                f(s);
+            }
+        }
+    }
+
+    /// Throw effects at about a quarter of the words, mostly line endings.
+    pub fn sprinkle(&mut self, index: usize, seed: u64) {
+        let Some(s) = self.sections.get(index) else { return };
+        let mut rng = crate::arrange::Rng(seed);
+        let mut out = Vec::new();
+        for (line, l) in s.lyrics.iter().enumerate() {
+            let n = l.split_whitespace().count();
+            for word in 0..n {
+                let odds = if word + 1 == n { 0.6 } else { 0.18 };
+                if rng.next() < odds {
+                    let mut fx = vec![Chop::ALL[rng.below(8)].0];
+                    let second = Chop::ALL[rng.below(8)].0;
+                    // up and down cancel out
+                    let clash = [Chop::Up, Chop::Down];
+                    if rng.next() < 0.25 && second != fx[0] && !(clash.contains(&fx[0]) && clash.contains(&second)) {
+                        fx.push(second);
+                    }
+                    out.push(Glitch { line, word, fx });
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Some((line, l)) = s.lyrics.iter().enumerate().find(|(_, l)| !l.trim().is_empty()) {
+                out.push(Glitch { line, word: l.split_whitespace().count() - 1, fx: vec![Chop::Stutter] });
+            }
+        }
+        self.with_same_words(index, |s| s.glitches = out.clone());
+    }
+
+    /// Choruses share their words, so set them all.
+    pub fn set_lyrics(&mut self, index: usize, lines: Vec<String>) {
+        let Some(role) = self.sections.get(index).map(|s| s.role) else { return };
+        for (i, s) in self.sections.iter_mut().enumerate() {
+            if i == index || (role == Role::Chorus && s.role == Role::Chorus) {
+                s.reword(lines.clone());
             }
         }
     }
