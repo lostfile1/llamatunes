@@ -1,6 +1,7 @@
 //! The window.
 
 use crate::arrange::Drum;
+use crate::edit::{self, Plan, Reach};
 use crate::llm::{self, Ask, Server, Started};
 use crate::player::Player;
 use crate::song::*;
@@ -40,7 +41,10 @@ enum Msg {
     Found(Option<Server>),
     Progress(String),
     /// The music is written; the words are still to come.
-    Band(Box<Song>, bool),
+    Band(Box<Song>),
+    /// New music for the open song, and the lanes it must not replace.
+    Music(Box<Song>, [bool; 5]),
+    Edited(Box<Song>, Plan),
     Words(Vec<Vec<String>>),
     SectionWords(usize, Vec<String>),
     Finished(Result<(), String>),
@@ -51,9 +55,21 @@ enum Msg {
 #[derive(Clone, Copy, PartialEq)]
 enum Job {
     Whole,
+    /// Everything that isn't locked.
     Music,
+    /// One instrument.
+    Lane(usize),
     Words,
     Section(usize),
+    /// A typed request.
+    Edit,
+}
+
+/// An AI change that can still be taken back.
+struct Review {
+    before: Song,
+    after: Song,
+    text: String,
 }
 
 struct App {
@@ -88,7 +104,13 @@ struct App {
 
     job: Option<Job>,
     job_text: String,
+    /// The music of a new song is done and its words are being written.
+    on_words: bool,
     stop: Arc<AtomicBool>,
+
+    request: String,
+    reach: Reach,
+    review: Option<Review>,
 
     notice: Option<(String, bool, Instant)>,
     tx: Sender<Msg>,
@@ -319,7 +341,11 @@ impl App {
             play_when_ready: false,
             job: None,
             job_text: String::new(),
+            on_words: false,
             stop: Arc::default(),
+            request: String::new(),
+            reach: Reach::Text,
+            review: None,
             notice,
             tx,
             rx,
@@ -365,18 +391,45 @@ impl App {
         }
     }
 
+    /// Carry out what's typed in the request box.
+    fn ask_change(&mut self, plan: Plan, ctx: &egui::Context) {
+        if !plan.needs_model() {
+            let before = self.song.clone();
+            self.song.apply(&plan, &serde_json::Value::Null);
+            self.review_from(before);
+            self.request.clear();
+            return;
+        }
+        self.begin_with(Job::Edit, plan, ctx);
+    }
+
+    /// Offer to keep or undo whatever just changed.
+    fn review_from(&mut self, before: Song) {
+        match edit::describe(&before, &self.song) {
+            Some(text) => self.review = Some(Review { before, after: self.song.clone(), text }),
+            None => self.say("Nothing changed. Try again, or word it differently.", false),
+        }
+    }
+
     fn begin(&mut self, job: Job, ctx: &egui::Context) {
+        self.begin_with(job, Plan::default(), ctx);
+    }
+
+    fn begin_with(&mut self, job: Job, plan: Plan, ctx: &egui::Context) {
         let Some(server) = self.server.clone() else {
             self.show_settings = true;
             return;
         };
         self.job = Some(job);
+        self.on_words = matches!(job, Job::Words | Job::Section(_));
         self.job_text.clear();
+        self.review = None;
         self.stop = Arc::default();
         let (tx, ctx, stop) = (self.tx.clone(), ctx.clone(), self.stop.clone());
         let old = self.song.clone();
         let prompt = if job == Job::Whole { self.prompt.clone() } else { old.prompt.clone() };
         let (style, length, seed) = (self.style.clone(), self.settings.length, fresh_seed());
+        let request = self.request.clone();
         std::thread::spawn(move || {
             let send = |m: Msg| {
                 let _ = tx.send(m);
@@ -392,14 +445,21 @@ impl App {
                 match job {
                     Job::Whole => {
                         let mut s = llm::write_band(&mut ask, &prompt, &style, length, seed)?;
-                        send(Msg::Band(Box::new(s.clone()), true));
+                        send(Msg::Band(Box::new(s.clone())));
                         llm::write_words(&mut ask, &mut s, &style, seed)?;
                         send(Msg::Words(words(s)));
                     }
-                    Job::Music => {
-                        let mut s = llm::write_band(&mut ask, &prompt, &style, length, seed)?;
-                        s.prompt = old.prompt.clone();
-                        send(Msg::Band(Box::new(s), false));
+                    Job::Music | Job::Lane(_) => {
+                        let keep = match job {
+                            Job::Lane(k) => std::array::from_fn(|i| i != k),
+                            _ => old.locks,
+                        };
+                        let s = llm::rewrite_band(&mut ask, &old, keep, &style, seed)?;
+                        send(Msg::Music(Box::new(s), keep));
+                    }
+                    Job::Edit => {
+                        let s = llm::change(&mut ask, &old, &plan, &request, seed)?;
+                        send(Msg::Edited(Box::new(s), plan.clone()));
                     }
                     Job::Words => {
                         let mut s = old.clone();
@@ -437,6 +497,7 @@ impl App {
         self.settled = song.clone();
         self.song = song;
         self.path = path;
+        self.review = None;
         self.undo.clear();
         self.changed = None;
         self.looping = false;
@@ -464,36 +525,63 @@ impl App {
                     self.server = s;
                 }
                 Msg::Progress(t) => self.job_text = t,
-                Msg::Band(song, whole) => {
+                Msg::Music(new, keep) => {
+                    let before = self.song.clone();
+                    self.song.take_music(&new, keep);
+                    self.review_from(before);
+                }
+                Msg::Edited(new, plan) => {
+                    // take only what was asked for, so changes made meanwhile survive
+                    let before = self.song.clone();
+                    self.song.apply(&plan, &new.as_reply(&plan));
+                    self.review_from(before);
+                    self.request.clear();
+                }
+                Msg::Band(song) => {
                     self.job_text.clear();
-                    if whole {
-                        let path = store::new_path(&song);
-                        self.open_song(*song, Some(path), ctx);
-                        self.save();
-                        self.play_when_ready = true;
-                    } else {
-                        // keep whatever was changed here while the model was busy
-                        let mut song = *song;
-                        song.title = self.song.title.clone();
-                        song.sections = std::mem::take(&mut self.song.sections);
-                        song.mix = self.song.mix.clone();
-                        self.song = song;
-                    }
+                    let path = store::new_path(&song);
+                    self.open_song(*song, Some(path), ctx);
+                    self.save();
+                    self.on_words = true;
                 }
                 Msg::Words(all) => {
+                    let edited = self.song != self.settled;
+                    let before = self.song.clone();
                     for (s, l) in self.song.sections.iter_mut().zip(all) {
                         if s.role.sings() {
                             s.lyrics = l;
+                            s.glitches.clear(); // they were on words that are gone
                         }
                     }
+                    if self.job == Some(Job::Whole) {
+                        // The song is only finished now, so this is when it plays, from the top.
+                        // If someone is already listening to the music, leave them be.
+                        if edited {
+                            self.undo.push(self.settled.clone());
+                        }
+                        self.settled = self.song.clone();
+                        self.changed = None;
+                        self.save();
+                        self.play_when_ready = !self.player.playing();
+                        self.render_now(ctx);
+                    } else {
+                        self.review_from(before);
+                    }
                 }
-                Msg::SectionWords(i, lines) => self.set_lyrics(i, lines),
+                Msg::SectionWords(i, lines) => {
+                    let before = self.song.clone();
+                    self.song.set_lyrics(i, lines);
+                    self.review_from(before);
+                }
                 Msg::Finished(r) => {
+                    let half = self.job == Some(Job::Whole) && self.on_words;
                     self.job = None;
                     if let Err(e) = r {
                         if e != llm::STOPPED {
                             self.server = None; // look again, in case it went away
                             self.say(e, true);
+                        } else if half {
+                            self.say("Stopped. The music is ready; press New words for lyrics.", false);
                         }
                     }
                 }
@@ -503,7 +591,8 @@ impl App {
                         Ok(r) => {
                             self.player.load(r.clone());
                             self.render = Some(r);
-                            if std::mem::take(&mut self.play_when_ready) {
+                            if std::mem::take(&mut self.play_when_ready) && !self.player.playing() {
+                                self.player.seek(0.0);
                                 self.player.play(true);
                             }
                         }
@@ -513,16 +602,6 @@ impl App {
                 Msg::Rendered(..) => {}
                 Msg::Exported(Ok(p)) => self.say(format!("Saved {}", p.display()), false),
                 Msg::Exported(Err(e)) => self.say(e, true),
-            }
-        }
-    }
-
-    /// Choruses share their words, so set them all.
-    fn set_lyrics(&mut self, index: usize, lines: Vec<String>) {
-        let Some(role) = self.song.sections.get(index).map(|s| s.role) else { return };
-        for (i, s) in self.song.sections.iter_mut().enumerate() {
-            if i == index || (role == Role::Chorus && s.role == Role::Chorus) {
-                s.lyrics = lines.clone();
             }
         }
     }
@@ -609,10 +688,10 @@ impl App {
         let ctx = ui.ctx().clone();
         if let Some(job) = self.job {
             let doing = match job {
-                Job::Whole | Job::Music if !self.job_text.contains("\"lines\"") && !self.job_text.contains("verse1") => {
-                    "Writing the music"
-                }
-                _ => "Writing the words",
+                Job::Edit => "Changing it".into(),
+                Job::Lane(k) => format!("New {}", LANES[k].to_lowercase()),
+                _ if self.on_words => "Writing the words".into(),
+                _ => "Writing the music".into(),
             };
             ui.horizontal(|ui| {
                 // drawn slowly on purpose: the model needs the processor more than we do
@@ -622,7 +701,10 @@ impl App {
                     self.stop.store(true, Ordering::Relaxed);
                 }
             });
-            let shown = preview(&self.job_text, doing.ends_with("words"));
+            if job == Job::Whole && self.on_words {
+                ui.label(RichText::new("It plays when the words are in. Press Play to hear the music now.").small().color(FADED));
+            }
+            let shown = if job == Job::Edit { String::new() } else { preview(&self.job_text, self.on_words) };
             if !shown.is_empty() {
                 ui.label(RichText::new(shown).color(FADED).italics());
             }
@@ -692,11 +774,32 @@ impl App {
         ui.add_space(4.0);
         ui.label(RichText::new("Mix").heading());
         let labels = [None, Some(KITS), Some(BASSES), Some(CHORDS), Some(LEADS)];
+        let mut redo = None;
         for lane in 0..5 {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(LANES[lane]).color(THREAD[lane]).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().button_padding.x = 6.0;
+                    ui.spacing_mut().button_padding.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let can = self.job.is_none() && self.server.is_some() && !self.song.locks[lane];
+                    let what = LANES[lane].to_lowercase();
+                    if ui
+                        .add_enabled(can, egui::Button::new(RichText::new("Redo").small()))
+                        .on_hover_text(if lane == 0 { "Have the AI write a new tune. The words stay.".into() } else { format!("Have the AI write new {what}. Everything else stays.") })
+                        .on_disabled_hover_text(if self.song.locks[lane] { "Unlock it first" } else { "Needs a connected model that isn't busy" })
+                        .clicked()
+                    {
+                        redo = Some(lane);
+                    }
+                    let lock = &mut self.song.locks[lane];
+                    if ui
+                        .add_enabled_ui(self.job.is_none(), |ui| toggle(ui, *lock, RichText::new("Lock").small()))
+                        .inner
+                        .on_hover_text("Keep the AI from changing this. You still can.")
+                        .clicked()
+                    {
+                        *lock = !*lock;
+                    }
                     let m = &mut self.song.mix;
                     for (name, on) in [("Solo", &mut m.solo[lane]), ("Mute", &mut m.mute[lane])] {
                         if toggle(ui, *on, RichText::new(name).small()).clicked() {
@@ -726,6 +829,10 @@ impl App {
             ui.painter().rect_filled(r, 0.0, PANEL);
             let peak = (self.player.peak(lane) * 1.6).min(1.0);
             ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * peak, 3.0)), 0.0, THREAD[lane]);
+        }
+        if let Some(k) = redo {
+            let ctx = ui.ctx().clone();
+            self.begin(Job::Lane(k), &ctx);
         }
         ui.add_space(8.0);
         ui.label(RichText::new("Zack").heading());
@@ -764,7 +871,7 @@ impl App {
         const ROWS: [f32; 5] = [VOX, 18.0, 11.0, 11.0, 14.0];
         let height = HEAD + ROWS.iter().sum::<f32>() + 4.0 * 2.0 + 6.0;
         let avail = ui.available_width();
-        let per_row = (avail / 230.0).floor().clamp(2.0, 6.0);
+        let per_row = (avail / 200.0).floor().clamp(2.0, 6.0);
         let full = (avail - GAP * (per_row - 1.0)) / per_row;
         let half = (full - GAP) / 2.0;
         let now = self.step_now();
@@ -805,6 +912,9 @@ impl App {
             let line = if chosen { WOOL } else if resp.hovered() { FADED } else { RAISED };
             p.rect_stroke(r, 3.0, Stroke::new(if chosen { 1.5_f32 } else { 1.0_f32 }, line), egui::StrokeKind::Inside);
             p.text(r.min + Vec2::new(7.0, 1.0), Align2::LEFT_TOP, capital(self.song.sections[i].role.name()), title_font(18.0), WOOL);
+            if self.song.sections[i].own.is_some() {
+                p.text(r.right_top() + Vec2::new(-7.0, 3.0), Align2::RIGHT_TOP, "own pattern", FontId::proportional(11.5), FADED);
+            }
             p.rect_filled(cloth, 0.0, GROUND);
             for bar in 1..steps / STEPS {
                 let bx = cloth.left() + (bar * STEPS) as f32 * cell;
@@ -832,7 +942,9 @@ impl App {
                 let hi = syl.iter().map(|s| s.midi).max().unwrap_or(1);
                 for s in syl.iter().filter(|s| inside(s.at)) {
                     let sung_now = self.player.playing() && now >= s.at as f64 && now < (s.at + s.len) as f64;
-                    block(s.at, s.len as f32, roll(top, VOX, 5.0, s.midi, lo, hi), 5.0, if sung_now { WOOL } else { tint(0) });
+                    let odd = sc.vocals.iter().flat_map(|l| &l.glitches).any(|g| s.at >= g.at && s.at < g.at + g.len);
+                    let c = if sung_now { WOOL } else if odd && gains[0] > 0.0 { Color32::from_rgb(0xff, 0xb8, 0xd0) } else { tint(0) };
+                    block(s.at, s.len as f32, roll(top, VOX, 5.0, s.midi, lo, hi), 5.0, c);
                 }
                 top += ROWS[0] + 2.0;
                 for h in sc.drums.iter().filter(|h| inside(h.at)) {
@@ -863,6 +975,103 @@ impl App {
             if now >= from as f64 && now < (from + steps) as f64 {
                 let x = cloth.left() + (now - from as f64) as f32 * cell;
                 p.vline(x, r.y_range(), Stroke::new(2.0_f32, WOOL));
+            }
+        }
+    }
+
+    /// Type a change in plain words; keep it or put it back.
+    fn request_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        // once the song moves on, "put back" would undo more than it says
+        let sound = |s: &Song| Song { mix: Mix::default(), locks: [false; 5], title: String::new(), ..s.clone() };
+        if self.review.as_ref().is_some_and(|r| sound(&r.after) != sound(&self.song)) {
+            self.review = None;
+        }
+        let mut answer = None;
+        if let Some(r) = &self.review {
+            egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32, THREAD[4])).corner_radius(3).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Put it back").clicked() {
+                            answer = Some(false);
+                        }
+                        if ui.button("Keep").clicked() {
+                            answer = Some(true);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(&r.text).truncate()).on_hover_text(&r.text);
+                        });
+                    });
+                });
+            });
+        }
+        if let (Some(keep), Some(r)) = (answer, self.review.take_if(|_| answer.is_some())) {
+            if !keep {
+                let title = self.song.title.clone();
+                let locks = self.song.locks;
+                self.song = Song { title, locks, ..r.before };
+            }
+        }
+        let mut plan = edit::plan(&self.request, &self.song, self.selected, self.reach);
+        ui.add_enabled_ui(self.job.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ready = plan.as_ref().is_ok_and(|p| !p.needs_model() || self.server.is_some());
+                    let why = if self.server.is_none() { "Connect a model first" } else { "Say what to change first" };
+                    let mut go = ui.add_enabled(ready, egui::Button::new("Change it")).on_disabled_hover_text(why).clicked();
+                    let names = [(Reach::Text, "Where I say"), (Reach::Selected, "Selected section"), (Reach::Everything, "Whole song")];
+                    let shown = names.iter().find(|n| n.0 == self.reach).map_or("", |n| n.1);
+                    egui::ComboBox::from_id_salt("reach").selected_text(shown).width(130.0).show_ui(ui, |ui| {
+                        for (r, name) in names {
+                            ui.selectable_value(&mut self.reach, r, name);
+                        }
+                    });
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.request)
+                            .hint_text(faint("Ask for a change, like: busier drums in the chorus"))
+                            .margin(egui::Margin::symmetric(8, 5))
+                            .desired_width(ui.available_width()),
+                    );
+                    // typing and Enter can arrive together, so look at the text as it is now
+                    if r.changed() {
+                        plan = edit::plan(&self.request, &self.song, self.selected, self.reach);
+                    }
+                    let ready = plan.as_ref().is_ok_and(|p| !p.needs_model() || self.server.is_some());
+                    go |= ready && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if let (true, Ok(p)) = (go, &plan) {
+                        self.ask_change(p.clone(), &ctx);
+                    }
+                });
+            });
+        });
+        match &plan {
+            _ if self.job.is_some() || self.request.trim().is_empty() => {}
+            Ok(p) => {
+                let mut what: Vec<String> = p.fields.iter().map(|f| f.to_string()).collect();
+                what.extend(p.settings.iter().map(|s| match *s { "bpm" => "tempo".into(), "grit" => "dirt".into(), s => s.to_string() }));
+                what.extend(p.sounds.iter().map(|k| format!("{} sound", LANES[*k].to_lowercase())));
+                what.extend(p.direct.iter().map(|(n, v)| match n.as_str() {
+                    "bpm" => format!("tempo ({v})"),
+                    _ => format!("{n} ({})", v.as_str().unwrap_or("")),
+                }));
+                what.extend(p.volume.iter().map(|(k, _)| format!("{} volume", LANES[*k].to_lowercase())));
+                if p.words {
+                    what.push("words".into());
+                }
+                if let Some(e) = p.effects.first() {
+                    what.push(format!("{} on {} word{}", e.3.name().to_lowercase(), p.effects.len(), if p.effects.len() == 1 { "" } else { "s" }));
+                }
+                if !p.sprinkle.is_empty() {
+                    what.push("effects on a few words".into());
+                }
+                if !p.chop.is_empty() {
+                    what.push("vocals into chops".into());
+                }
+                let text = format!("Can change: {}. Where: {}.", what.join(", "), p.place_text(&self.song));
+                ui.label(RichText::new(text).small().color(FADED));
+            }
+            Err(e) => {
+                ui.label(RichText::new(e).small().color(THREAD[1]));
             }
         }
     }
@@ -917,14 +1126,16 @@ impl App {
                 _ if role.sings() => "Type words for Zack to sing, one line at a time.",
                 _ => "No words here. Type some if you want them.",
             };
-            let r = ui.add(
+            let r = ui.add_enabled(
+                self.job != Some(Job::Edit),
                 egui::TextEdit::multiline(&mut text).hint_text(faint(hint)).desired_rows(6).desired_width(f32::INFINITY),
             );
             if r.changed() {
-                self.set_lyrics(i, text.split('\n').map(str::to_string).collect());
+                self.song.set_lyrics(i, text.split('\n').map(str::to_string).collect());
             }
             ui.horizontal_wrapped(|ui| {
                 let can = self.job.is_none() && self.server.is_some();
+                let free = self.song.locks.contains(&false);
                 let why = "Connect a model first";
                 let sings = !self.song.sections[i].lyrics.iter().all(|l| l.trim().is_empty());
                 if ui.add_enabled(can && sings, egui::Button::new("Rewrite these")).on_disabled_hover_text(why).clicked() {
@@ -933,15 +1144,95 @@ impl App {
                 if ui.add_enabled(can, egui::Button::new("New words")).on_hover_text("Rewrite every lyric, keep the music").on_disabled_hover_text(why).clicked() {
                     self.begin(Job::Words, &ctx);
                 }
-                if ui.add_enabled(can, egui::Button::new("New music")).on_hover_text("Rewrite the music, keep every lyric").on_disabled_hover_text(why).clicked() {
+                if ui.add_enabled(can && free, egui::Button::new("New music")).on_hover_text("Rewrite the music, keep every lyric and anything locked").on_disabled_hover_text(why).clicked() {
                     self.begin(Job::Music, &ctx);
                 }
             });
             if role == Role::Chorus {
-                ui.label(RichText::new("All choruses share these words.").small().color(FADED));
+                ui.label(RichText::new("All choruses share these words and their effects.").small().color(FADED));
             }
-            self.pattern(&mut cols[1], role);
+            self.glitch_words(ui, i);
+            // a running request answers for the song as it was, so patterns hold still
+            if self.job == Some(Job::Edit) {
+                cols[1].disable();
+            }
+            self.pattern(&mut cols[1], i);
         });
+    }
+
+    /// Click a word to mangle it, or chop the whole section up.
+    fn glitch_words(&mut self, ui: &mut egui::Ui, i: usize) {
+        let s = &self.song.sections[i];
+        let (worded, chopped, drop) = (s.has_words(), s.is_chopped(), s.role == Role::Drop);
+        if !worded && !drop {
+            return;
+        }
+        if self.job == Some(Job::Edit) {
+            ui.disable();
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Glitch").color(THREAD[0]));
+            if worded {
+                if toggle(ui, chopped, RichText::new("Chop it up").small())
+                    .on_hover_text("Play the words like a sampler instead of singing them")
+                    .clicked()
+                {
+                    self.song.sections[i].chopped = !chopped;
+                }
+            } else {
+                ui.label(RichText::new("Zack chops up the title").small().color(FADED));
+            }
+            if chopped {
+                if ui.button(RichText::new("New chop").small()).on_hover_text("Roll a different pattern").clicked() {
+                    self.song.sections[i].chop = 1 + (fresh_seed() % 1_000_000) as u32;
+                }
+            } else {
+                if ui.button(RichText::new("Surprise me").small()).on_hover_text("Throw effects at a few words").clicked() {
+                    self.song.sprinkle(i, fresh_seed());
+                }
+                if !self.song.sections[i].glitches.is_empty() && ui.button(RichText::new("Clear").small()).clicked() {
+                    self.song.with_same_words(i, |s| s.glitches.clear());
+                }
+            }
+        });
+        if chopped {
+            return;
+        }
+        let lines = self.song.sections[i].lyrics.clone();
+        let mut set = None;
+        for (l, line) in lines.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                ui.spacing_mut().button_padding = Vec2::new(5.0, 1.0);
+                ui.spacing_mut().interact_size.y = 20.0;
+                for (w, word) in line.split_whitespace().enumerate() {
+                    let fx = self.song.sections[i].fx(l, w).to_vec();
+                    let mut b = egui::Button::new(RichText::new(word).small());
+                    if !fx.is_empty() {
+                        b = b.fill(Color32::from_rgb(0x96, 0x22, 0x4c));
+                    }
+                    let stay = egui::containers::menu::MenuConfig::new()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    let (r, _) = egui::containers::menu::MenuButton::from_button(b).config(stay).ui(ui, |ui| {
+                        for (c, name, what) in Chop::ALL {
+                            let mut on = fx.contains(&c);
+                            if ui.checkbox(&mut on, name).on_hover_text(what).changed() {
+                                let mut fx = fx.clone();
+                                if on { fx.push(c) } else { fx.retain(|x| *x != c) }
+                                set = Some((l, w, fx));
+                            }
+                        }
+                    });
+                    if !fx.is_empty() {
+                        r.on_hover_text(edit::list(&fx.iter().map(|f| f.name().to_string()).collect::<Vec<_>>()));
+                    }
+                }
+            });
+        }
+        if let Some((l, w, fx)) = set {
+            self.song.with_same_words(i, |s| s.set_fx(l, w, fx.clone()));
+        }
     }
 
     fn add_section(&mut self, ui: &mut egui::Ui) {
@@ -949,15 +1240,15 @@ impl App {
             for role in Role::ALL {
                 if ui.button(capital(role.name())).clicked() {
                     // a new chorus sings what the others do
-                    let lyrics = self
+                    let (lyrics, glitches) = self
                         .song
                         .sections
                         .iter()
                         .find(|s| role == Role::Chorus && s.role == role)
-                        .map(|s| s.lyrics.clone())
+                        .map(|s| (s.lyrics.clone(), s.glitches.clone()))
                         .unwrap_or_default();
                     let at = (self.selected + 1).min(self.song.sections.len());
-                    self.song.sections.insert(at, Section { role, lyrics });
+                    self.song.sections.insert(at, Section { lyrics, glitches, ..Section::new(role) });
                     self.selected = at;
                     ui.close();
                 }
@@ -966,8 +1257,29 @@ impl App {
     }
 
     /// The one-bar loop, chords and melody behind this kind of section.
-    fn pattern(&mut self, ui: &mut egui::Ui, role: Role) {
-        let which = role.part();
+    fn pattern(&mut self, ui: &mut egui::Ui, index: usize) {
+        let which = self.song.sections[index].role.part();
+        let own = self.song.sections[index].own.is_some();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let shared = edit::place_label(&self.song, &edit::Place::Shared(which));
+            if toggle(ui, !own, RichText::new("Shared").small())
+                .on_hover_text(format!("Edits here change {shared} together.\nChoosing this drops the section's own pattern."))
+                .clicked()
+            {
+                self.song.sections[index].own = None;
+            }
+            if toggle(ui, own, RichText::new("Just this one").small())
+                .on_hover_text("Give this section its own pattern, so edits leave the others alone")
+                .clicked()
+                && !own
+            {
+                self.song.sections[index].own = Some(self.song.parts[which].clone());
+            }
+            let note = if own { "Edits stay in this section".to_string() } else { format!("Edits change {shared}") };
+            ui.add(egui::Label::new(RichText::new(note).small().color(FADED)).truncate());
+        });
+        let own = self.song.sections[index].own.is_some();
         let names: Vec<String> = (1..=7).map(|d| chord_name(&self.song, d)).collect();
         let now = self.step_now();
         let playing_here = self.player.playing()
@@ -976,8 +1288,10 @@ impl App {
                 .starts()
                 .iter()
                 .zip(&self.song.sections)
-                .any(|(b, s)| s.role.part() == which && now >= (b * 16) as f64 && now < ((b + s.bars()) * 16) as f64);
-        let part = &mut self.song.parts[which];
+                .enumerate()
+                .any(|(i, (b, s))| (if own { i == index } else { s.own.is_none() && s.role.part() == which }) && now >= (b * 16) as f64 && now < ((b + s.bars()) * 16) as f64);
+        let Song { sections, parts, .. } = &mut self.song;
+        let part = sections[index].own.as_mut().unwrap_or(&mut parts[which]);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             ui.label(RichText::new("Chords").color(THREAD[3]));
@@ -1089,8 +1403,9 @@ impl App {
             )
             .on_hover_text("Click to rename");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo")).clicked() {
+                if ui.add_enabled(!self.undo.is_empty() && self.job.is_none(), egui::Button::new("Undo")).clicked() {
                     if let Some(s) = self.undo.pop() {
+                        self.review = None;
                         self.song = s.clone();
                         self.settled = s;
                         self.changed = None;
@@ -1251,7 +1566,7 @@ impl App {
             if busy || self.changed.is_none() {
                 self.changed = Some(Instant::now());
             } else if self.changed.is_some_and(|t| t.elapsed() > Duration::from_millis(400)) {
-                let sound = |s: &Song| Song { mix: Mix::default(), prompt: String::new(), ..s.clone() };
+                let sound = |s: &Song| Song { mix: Mix::default(), locks: [false; 5], prompt: String::new(), ..s.clone() };
                 let audible = sound(&self.song) != sound(&self.settled);
                 if self.path.is_none() {
                     // editing the built-in song makes it yours
@@ -1299,15 +1614,18 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").frame(edge(GROUND)).show(ctx, |ui| self.header(ui));
         egui::TopBottomPanel::bottom("bottom").frame(edge(PANEL)).show(ctx, |ui| self.transport(ui));
         egui::SidePanel::left("left").frame(edge(GROUND)).resizable(false).exact_width(262.0).show(ctx, |ui| self.writer(ui));
-        egui::SidePanel::right("right").frame(edge(GROUND)).resizable(false).exact_width(244.0).show(ctx, |ui| {
+        egui::SidePanel::right("right").frame(edge(GROUND)).resizable(false).exact_width(276.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.mixer(ui));
         });
         egui::CentralPanel::default().frame(edge(GROUND)).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(ui.available_width() - 8.0); // room for the scroll bar
                 self.song_details(ui);
                 ui.add_space(4.0);
                 self.cloth(ui);
-                ui.add_space(8.0);
+                ui.add_space(6.0);
+                self.request_bar(ui);
+                ui.add_space(6.0);
                 self.section_editor(ui);
             });
         });

@@ -47,6 +47,54 @@ fn same_song_same_sound() {
 }
 
 #[test]
+fn every_effect_is_heard_and_stays_in_time() {
+    let plain = synth::render(&Song::demo()).unwrap();
+    // "fire", the last word of line 3 in the first chorus, bars 13 to 20
+    for (fx, name, _) in Chop::ALL {
+        let mut s = Song::demo();
+        s.with_same_words(2, |x| x.set_fx(2, 4, vec![fx]));
+        let r = synth::render(&s).unwrap();
+        assert_eq!(r.frames, plain.frames);
+        assert!(r.stems[1] == plain.stems[1], "{name} touched the drums");
+        let bar = (16.0 * r.step) as usize * 2;
+        let (a, b) = (&plain.stems[0], &r.stems[0]);
+        let off = |x: usize| a[x * bar..(x + 1) * bar].iter().zip(&b[x * bar..]).map(|(p, q)| (*p as i64 - *q as i64).abs()).sum::<i64>() / bar as i64;
+        // the word is in both choruses; elsewhere only the automatic level may move, a hair
+        let loud = |x: usize| a[x * bar..(x + 1) * bar].iter().map(|p| (*p as i64).abs()).sum::<i64>() / bar as i64;
+        for x in [17, 33] {
+            assert!(off(x) * 8 > loud(x), "{name}: {} of {}", off(x), loud(x));
+        }
+        for x in [5, 12, 22] {
+            assert!(off(x) * 25 < loud(x), "{name} leaked: {} of {}", off(x), loud(x));
+        }
+    }
+}
+
+#[test]
+fn effects_follow_their_word() {
+    let mut s = Song::demo();
+    s.with_same_words(2, |x| x.set_fx(2, 4, vec![Chop::Roll]));
+    let mut l = s.sections[2].lyrics.clone();
+    l[2] = "set the whole fence on fire".into();
+    l.insert(0, "hey".into());
+    s.set_lyrics(2, l.clone());
+    l[3] = "set the whole fence on fire".into();
+    s.set_lyrics(2, l);
+    for i in [2, 4] {
+        assert!(s.sections[i].glitches.len() <= 1);
+    }
+    let mut s = Song::demo();
+    s.with_same_words(2, |x| x.set_fx(2, 4, vec![Chop::Roll]));
+    let mut l = s.sections[2].lyrics.clone();
+    l[2] = "set the whole fence on fire".into();
+    s.set_lyrics(2, l.clone());
+    assert_eq!(s.sections[4].fx(2, 5), [Chop::Roll]);
+    l.insert(0, "hey".into());
+    s.set_lyrics(2, l);
+    assert_eq!(s.sections[4].fx(3, 5), [Chop::Roll]);
+}
+
+#[test]
 fn junk_songs_still_play() {
     let mut rng = Rng(3);
     let junk = ["", "x", "<c4:9>", "[QQ]", "ZZZZ bcdf", "caf\u{e9} \u{1F999} 1999", "supercalifragilistic ".repeat(9).leak(), "- - -"];
@@ -70,7 +118,9 @@ fn junk_songs_still_play() {
             .map(|_| Part { melody: vec![-9, 40], chords: vec![9; rng.below(6)], bass: "999".into(), kick: "\u{e9}xX".into(), ..Part::default() })
             .collect();
         s.sections = (0..rng.below(5))
-            .map(|_| Section { role: Role::ALL[rng.below(7)], lyrics: (0..rng.below(18)).map(|_| any(&junk, &mut rng)).collect() })
+            .map(|_| Section { own: (rng.below(3) == 0).then(|| Part { snare: "xx".into(), chords: vec![], ..Part::default() }), role: Role::ALL[rng.below(7)], lyrics: (0..rng.below(18)).map(|_| any(&junk, &mut rng)).collect(),
+                glitches: (0..rng.below(9)).map(|_| Glitch { line: rng.below(6), word: rng.below(4), fx: (0..rng.below(4)).map(|_| Chop::ALL[rng.below(8)].0).collect() }).collect(),
+                chopped: rng.below(3) == 0, chop: rng.below(4) as u32 })
             .collect();
         s.sanitize();
         let r = synth::render(&s).unwrap_or_else(|e| panic!("round {round}: {e}\n{}", s.to_json()));

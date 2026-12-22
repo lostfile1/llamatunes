@@ -3,6 +3,7 @@
 
 mod app;
 mod arrange;
+mod edit;
 mod llm;
 mod midi;
 mod player;

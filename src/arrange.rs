@@ -2,7 +2,7 @@
 //! notes: which instruments play in which section, fills, build-ups, and
 //! where every sung syllable lands.
 
-use crate::song::{Role, Song, STEPS};
+use crate::song::{Chop, Role, Song, STEPS};
 use zack::phonemes::PHONEMES;
 use zack::{Token, Zack};
 
@@ -54,6 +54,15 @@ pub struct Line {
     pub syllables: Vec<Syllable>,
     pub harmony: bool,
     pub stutter: bool,
+    pub glitches: Vec<Glitched>,
+}
+
+/// Effects on a stretch of a sung line. Octave jumps are already in the notes.
+#[derive(Clone, Debug)]
+pub struct Glitched {
+    pub at: usize,
+    pub len: usize,
+    pub fx: Vec<Chop>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -89,6 +98,8 @@ pub struct Bare {
     pub text: String,
     pub phonemes: String,
     pub stress: bool,
+    /// Which word of the line it belongs to.
+    pub word: usize,
 }
 
 const WEAK: &[&str] = &[
@@ -114,7 +125,10 @@ pub fn syllables(zack: &Zack, line: &str) -> Vec<Bare> {
     // consonants with no vowel of their own, waiting for the next syllable
     let mut loose: Vec<String> = Vec::new();
     let clean: String = line.chars().map(|c| if "[]<>".contains(c) { ' ' } else { c }).collect();
-    for word in clean.split(|c: char| c.is_whitespace() || c == '-' || c == '\u{2014}').filter(|w| !w.is_empty()) {
+    let pieces = clean.split_whitespace().enumerate().flat_map(|(i, w)| {
+        w.split(['-', '\u{2014}']).filter(|p| !p.is_empty()).map(move |p| (i, p))
+    });
+    for (index, word) in pieces {
         let Ok(tokens) = zack.tokens(word) else { continue };
         let ph: Vec<(&str, bool, bool)> = tokens
             .iter()
@@ -163,7 +177,7 @@ pub fn syllables(zack: &Zack, line: &str) -> Vec<Bare> {
                 text.push('-');
             }
             let stress = if n == 1 { !WEAK.contains(&bare.as_str()) } else { ph[vowels[i]].2 };
-            out.push(Bare { text, phonemes: names.join(" "), stress });
+            out.push(Bare { text, phonemes: names.join(" "), stress, word: index });
         }
     }
     out
@@ -259,6 +273,55 @@ fn on(s: &str, step: usize) -> bool {
     s.as_bytes().get(step) == Some(&b'x')
 }
 
+/// A rolled chop pattern: a two-bar idea, repeated with its ending changed.
+fn chop(out: &mut Vec<Line>, song: &Song, index: usize, bare: &[Bare], t0: usize, root: i32) {
+    let section = &song.sections[index];
+    let part = song.part_of(index);
+    let mut rng = Rng(song.seed ^ (section.chop as u64).wrapping_mul(0x9E37_79B9));
+    let grids: [&[usize]; 6] = [
+        &[0, 3, 6, 8, 11, 14],
+        &[0, 2, 3, 6, 8, 10, 11, 14],
+        &[0, 1, 2, 4, 8, 9, 10, 12],
+        &[0, 4, 6, 7, 10, 12, 14, 15],
+        &[2, 3, 6, 10, 11, 14],
+        &[0, 3, 4, 7, 8, 11, 12, 14],
+    ];
+    // a chop hangs on one or two syllables, not the whole lyric
+    let first = rng.below(bare.len());
+    let hook = [first, first, (first + 1) % bare.len(), rng.below(bare.len())];
+    let mut idea: Vec<(usize, usize, i32)> = Vec::new(); // step, syllable, melody index
+    for bar in 0..2 {
+        for s in grids[rng.below(grids.len())] {
+            idea.push((bar * STEPS + s, hook[rng.below(4)], rng.below(part.melody.len()) as i32));
+        }
+    }
+    let fx = [Chop::Stutter, Chop::Roll, Chop::Reverse, Chop::Gate, Chop::Tape, Chop::Crush];
+    let spots: Vec<(usize, Chop)> = (0..2 + rng.below(3)).map(|_| (rng.below(idea.len()), fx[rng.below(fx.len())])).collect();
+    for half in 0..section.bars() / 2 {
+        let at = t0 + half * 2 * STEPS;
+        let turn = half % 2 == 1; // every other time, jump up at the end
+        let mut syllables = Vec::new();
+        for (i, (s, which, m)) in idea.iter().enumerate() {
+            let next = idea.get(i + 1).map_or(2 * STEPS, |n| n.0);
+            let chord = part.chords[(half * 2 + s / STEPS) % part.chords.len()];
+            let d = chord_tone(part.melody[*m as usize], chord);
+            let jump = if turn && *s >= 24 { 12 } else { 0 };
+            let b = &bare[*which];
+            syllables.push(Syllable {
+                text: b.text.clone(),
+                phonemes: b.phonemes.clone(),
+                at: at + s,
+                len: (next - s).clamp(1, 3),
+                midi: root + song.degree(d) + jump,
+                harmony: root + song.degree(d + 2) + jump,
+                stress: s % 4 == 0,
+            });
+        }
+        let glitches = spots.iter().map(|(i, c)| Glitched { at: syllables[*i].at, len: syllables[*i].len, fx: vec![*c] }).collect();
+        out.push(Line { at, syllables, harmony: false, stutter: false, glitches });
+    }
+}
+
 pub fn arrange(song: &Song, zack: &Zack) -> Score {
     let mut sc = Score { steps: song.bars() * STEPS, ..Score::default() };
     let mut verses = 0;
@@ -267,7 +330,7 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
         if role == Role::Verse {
             verses += 1;
         }
-        let part = &song.parts[role.part()];
+        let part = song.part_of(index);
         let bars = section.bars();
         let mut rng = Rng(song.seed ^ (role as u64 + 1).wrapping_mul(0x1234_5678_9ABC));
         let t0 = start * STEPS;
@@ -425,11 +488,14 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
         for g in &mut groove {
             *g = 0.7 * rng.next();
         }
-        let sung: Vec<&String> = section.lyrics.iter().filter(|l| !l.trim().is_empty()).collect();
-        if role == Role::Drop && sung.is_empty() {
-            // chop up the title, sampler style
-            let bare = syllables(zack, &song.title);
-            if !bare.is_empty() {
+        let sung: Vec<(usize, &String)> = section.lyrics.iter().enumerate().filter(|(_, l)| !l.trim().is_empty()).collect();
+        if section.is_chopped() {
+            // sampler style, on this section's words or the title
+            let source = if sung.is_empty() { song.title.clone() } else { sung.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join(" ") };
+            let bare = syllables(zack, &source);
+            if section.chop > 0 && !bare.is_empty() {
+                chop(&mut sc.vocals, song, index, &bare, t0, vroot);
+            } else if !bare.is_empty() {
                 let pattern = [[0, 2, 4, 7, 10, 12, 14], [0, 3, 6, 8, 11, 14, 15], [0, 1, 2, 4, 8, 11, 14]][rng.below(3)];
                 for half in 0..bars / 2 {
                     let at = t0 + half * 2 * STEPS;
@@ -452,14 +518,14 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
                             });
                         }
                     }
-                    sc.vocals.push(Line { at, syllables: syl, harmony: false, stutter: false });
+                    sc.vocals.push(Line { at, syllables: syl, harmony: false, stutter: false, glitches: Vec::new() });
                 }
             }
             continue;
         }
         let (width, taken) = slots(sung.len(), bars * STEPS);
         let count = taken.len();
-        for (n, (text, slot)) in sung.into_iter().zip(taken).enumerate() {
+        for (n, ((row, text), slot)) in sung.into_iter().zip(taken).enumerate() {
             let bare = syllables(zack, text);
             if bare.is_empty() {
                 continue;
@@ -488,21 +554,32 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
                 }
                 let next = spots.get(i + 1).copied().unwrap_or(width);
                 let len = (next - s).min(if final_one { 8 } else { 6 }).max(1);
+                let fx = section.fx(row, b.word);
+                let jump = 12 * (fx.contains(&Chop::Up) as i32 - fx.contains(&Chop::Down) as i32);
                 syl.push(Syllable {
                     text: b.text.clone(),
                     phonemes: b.phonemes.clone(),
                     at: at + s,
                     len,
-                    midi: vroot + song.degree(d),
-                    harmony: vroot + song.degree(d + 2),
+                    midi: vroot + song.degree(d) + jump,
+                    harmony: vroot + song.degree(d + 2) + jump,
                     stress: b.stress,
                 });
             }
+            let mut glitches: Vec<Glitched> = Vec::new();
+            for g in section.glitches.iter().filter(|g| g.line == row) {
+                let mine = || syl.iter().zip(&bare).filter(|(_, b)| b.word == g.word).map(|(s, _)| s);
+                if let (Some(a), Some(z)) = (mine().next(), mine().last()) {
+                    glitches.push(Glitched { at: a.at, len: z.at + z.len - a.at, fx: g.fx.clone() });
+                }
+            }
+            let last_word = bare.last().map(|b| section.fx(row, b.word).is_empty());
             sc.vocals.push(Line {
+                glitches,
                 at,
                 syllables: syl,
                 harmony: song.vocal.harmony && role == Role::Chorus,
-                stutter: song.vocal.stutter && n + 1 == count,
+                stutter: song.vocal.stutter && n + 1 == count && last_word == Some(true),
             });
         }
     }
