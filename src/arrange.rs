@@ -25,6 +25,8 @@ pub struct Hit {
     pub vel: f32,
     /// Only used by `Riser`.
     pub len: usize,
+    /// How far past `at` it lands, in steps. Rolls use this.
+    pub off: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +75,18 @@ pub struct Score {
     pub chords: Vec<Note>,
     pub lead: Vec<Note>,
     pub vocals: Vec<Line>,
+    pub beats: Vec<BeatFx>,
+    /// (step, letter from `fx::SOUNDS`)
+    pub sounds: Vec<(usize, char)>,
+}
+
+/// An effect over the whole mix.
+#[derive(Clone, Debug)]
+pub struct BeatFx {
+    pub at: usize,
+    pub len: usize,
+    pub fx: Chop,
+    pub vocals: bool,
 }
 
 /// splitmix64
@@ -256,7 +270,7 @@ fn slots(lines: usize, steps: usize) -> (usize, Vec<usize>) {
 }
 
 /// Lowest MIDI note at or above `floor` with the pitch class of the key.
-fn root_above(song: &Song, floor: i32) -> i32 {
+pub fn root_above(song: &Song, floor: i32) -> i32 {
     floor + (song.root() - floor).rem_euclid(12)
 }
 
@@ -270,7 +284,16 @@ fn digits(s: &str) -> Vec<Option<i32>> {
 }
 
 fn on(s: &str, step: usize) -> bool {
-    s.as_bytes().get(step) == Some(&b'x')
+    roll(s, step) > 0
+}
+
+/// Hits in a drum step: 0 for none, 1 for a plain one, up to 4 for a roll.
+fn roll(s: &str, step: usize) -> usize {
+    match s.as_bytes().get(step) {
+        Some(b'x') => 1,
+        Some(n @ b'2'..=b'4') => (n - b'0') as usize,
+        _ => 0,
+    }
 }
 
 /// A rolled chop pattern: a two-bar idea, repeated with its ending changed.
@@ -337,7 +360,8 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
         let chord_at = |bar: usize| part.chords[bar % part.chords.len()];
 
         // ---- drums
-        let mut hit = |at: usize, drum: Drum, vel: f32| sc.drums.push(Hit { at: t0 + at, drum, vel, len: 0 });
+        let before = sc.drums.len();
+        let mut hit = |at: usize, drum: Drum, vel: f32| sc.drums.push(Hit { at: t0 + at, drum, vel, len: 0, off: 0.0 });
         if matches!(role, Role::Chorus | Role::Drop) || (role == Role::Verse && index > 0) {
             hit(0, Drum::Crash, if role == Role::Verse { 0.5 } else { 0.9 });
         }
@@ -368,7 +392,7 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
                     continue;
                 }
                 let (k, sn, h) = match role {
-                    Role::Intro => (bar >= 2, false, true),
+                    Role::Intro => (bar >= bars / 2, false, true),
                     Role::Outro => (bar < 2, bar < 2, true),
                     _ => (true, true, true),
                 };
@@ -377,7 +401,7 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
                 }
                 if sn && on(&part.snare, s) {
                     hit(b + s, Drum::Snare, if s % 8 == 4 { 1.0 } else { 0.7 });
-                } else if sn && song.sounds.drums == "breaks" && ghosts[s] && s % 4 != 0 && role != Role::Bridge {
+                } else if sn && ["breaks", "jungle"].contains(&song.sounds.drums.as_str()) && ghosts[s] && s % 4 != 0 && role != Role::Bridge {
                     hit(b + s, Drum::Snare, 0.22);
                 }
                 if h && on(&part.hat, s) {
@@ -386,8 +410,39 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
                 }
             }
         }
+        // the hits above are where rolls start; add the rest of each
+        let mut extra = Vec::new();
+        for h in &sc.drums[before..] {
+            let p = match h.drum {
+                Drum::Kick => &part.kick,
+                Drum::Snare => &part.snare,
+                Drum::Hat | Drum::OpenHat => &part.hat,
+                _ => continue,
+            };
+            let n = if role == Role::Build { 1 } else { roll(p, h.at % STEPS) };
+            for k in 1..n {
+                extra.push(Hit { off: k as f32 / n as f32, vel: h.vel * (1.0 - 0.15 * k as f32), ..h.clone() });
+            }
+        }
+        sc.drums.extend(extra);
+
+        // ---- glitch track and sound effects
+        let mut last: Option<(usize, char)> = None;
+        for (b, c) in section.beats.chars().enumerate() {
+            let at = t0 + b * 4;
+            if let Some(fx) = crate::fx::beat_fx(c) {
+                // a tape stop painted over several beats is one long one
+                match sc.beats.last_mut() {
+                    Some(f) if fx == Chop::Tape && last == Some((b.wrapping_sub(1), 't')) => f.len += 4,
+                    _ => sc.beats.push(BeatFx { at, len: 4, fx, vocals: !section.spare_vocals }),
+                }
+            }
+            last = Some((b, c));
+        }
+        sc.sounds.extend(section.sounds.chars().enumerate().filter(|(_, c)| *c != '.').map(|(b, c)| (t0 + b * 4, c)));
+
         if role == Role::Build {
-            sc.drums.push(Hit { at: t0, drum: Drum::Riser, vel: 0.8, len: bars * STEPS });
+            sc.drums.push(Hit { at: t0, drum: Drum::Riser, vel: 0.8, len: bars * STEPS, off: 0.0 });
         }
 
         // ---- bass

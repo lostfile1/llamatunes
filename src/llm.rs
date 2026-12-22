@@ -329,11 +329,20 @@ The chorus melody sits higher than the verse melody.
 Genre guide:
 - breakcore, digital hardcore: 160-185 bpm, breaks or gabber drums, reese bass, chip or scream lead, grit 6-9, \
 kick x..x......xx...., snare ....x..x.x..x..x
-- house, techno: 120-135 bpm, punchy drums, kick x...x...x...x..., hat ..x...x...x...x.
-- drum and bass: 170-176 bpm, breaks drums, reese or sub bass, kick x.........x....., snare ....x.......x...
+- house, techno: 120-135 bpm, 909 drums, kick x...x...x...x..., hat ..x...x...x...x.
+- drum and bass, jungle: 165-176 bpm, breaks or jungle drums, reese or sub bass, kick x.........x....., snare ....x.......x...
 - synthwave: 90-115 bpm, punchy drums, saw bass, supersaw or pad chords, bass 1.1.1.1.1.1.1.1.
-- trap, hip hop: 130-150 bpm, 808 drums, sub bass, chant delivery, snare ........x......., bell lead
+- trap, hip hop: 130-150 bpm, trap or 808 drums, sub bass, chant delivery, snare ........x......., bell lead
+- UK garage: 130-136 bpm, garage drums, kick x.........x....., snare ....x.......x..., organ or stab chords, sub bass
+- industrial: 110-145 bpm, industrial drums, acid or saw bass, scream lead, phrygian, grit 7-10
+- electro: 110-130 bpm, electro drums, square bass, kick x.....x...x.....
+- lofi: 72-90 bpm, lofi drums, sub bass, pad chords, bell lead, grit 1-3, few notes
+- punk, rock: 150-180 bpm, acoustic drums, saw bass, square lead, grit 4-7
 - chiptune: 140-170 bpm, chip drums, square bass, arp chords, chip lead
+- glitchcore: 150-180 bpm, trap or breaks drums, fuzz or reese bass, hyper or chip lead, crystal or supersaw chords, \
+elf voice, grit 5-8, busy hats, a short sweet hook over ugly drums
+- hyperpop: 140-165 bpm, trap or punchy drums, fuzz or wobble bass, hyper lead, supersaw chords, major, elf voice, grit 3-6
+- dubstep: 140 bpm, trap or industrial drums, wobble bass, kick x.........x....., snare ........x.......
 - slow and sad: 70-95 bpm, pad chords, bell lead, sub bass, grit 0-2
 
 Fit every choice to the request. Make the verse, chorus and bridge clearly different from each other.";
@@ -488,6 +497,7 @@ stay close to the current values.
 How the form works:
 - Patterns are 16 characters, one bar of sixteenth notes. In drum patterns x is a hit and . is silence. \
 Characters 1, 5, 9 and 13 are the main beats.
+- In drum patterns 2, 3 and 4 are fast rolls: that many hits squeezed into one step. Use them for glitchy or trap drums.
 - Bass digits are scale degrees counted from the chord root: 1 root, 3 third, 5 fifth, 8 octave. . is silence.
 - Lead digits are scale degrees of the key, 1 to 9. . is silence.
 - Chords are four scale degrees from 1 to 7, one per bar.
@@ -525,7 +535,11 @@ pub fn change(ask: &mut Ask, song: &Song, plan: &Plan, text: &str, seed: u64) ->
         now.insert(SOUNDS[*k].0.into(), json!(current[*k]));
     }
     if !plan.fields.is_empty() {
-        let each = plan.places.iter().map(|(key, _)| (key.clone(), pattern_schema(&plan.fields))).collect();
+        let rolls = |v: Value| -> Value {
+            // edits may use rolls; fresh songs start plain
+            serde_json::from_str(&v.to_string().replace("^[x.]{16}$", "^[x.234]{16}$")).unwrap_or(v)
+        };
+        let each = plan.places.iter().map(|(key, _)| (key.clone(), rolls(pattern_schema(&plan.fields)))).collect();
         props.insert("patterns".into(), object(each));
         let each: serde_json::Map<String, Value> =
             plan.places.iter().map(|(key, p)| (key.clone(), song.current(p, &plan.fields))).collect();

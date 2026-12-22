@@ -1,12 +1,13 @@
 //! The window.
 
-use crate::arrange::Drum;
+use crate::arrange::{root_above, Drum};
 use crate::edit::{self, Plan, Reach};
 use crate::llm::{self, Ask, Server, Started};
 use crate::player::Player;
 use crate::song::*;
 use crate::store::{self, Export, Settings};
-use crate::synth::{self, Render, RATE};
+use crate::synth::{self, Render, Taste, RATE};
+use crate::fx;
 use eframe::egui::{self, Align2, Color32, FontFamily, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,8 +30,10 @@ const THREAD: [Color32; 5] = [
     Color32::from_rgb(0x9a, 0xcc, 0x4a),
 ];
 
-const STYLES: [&str; 8] =
-    ["breakcore", "techno", "drum and bass", "synthwave", "chiptune", "trap", "digital hardcore", "slow and sad"];
+const STYLES: [&str; 14] = [
+    "glitchcore", "breakcore", "hyperpop", "digital hardcore", "jungle", "techno", "UK garage", "dubstep", "trap", "synthwave",
+    "chiptune", "industrial", "lofi", "slow and sad",
+];
 
 pub fn fresh_seed() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64 >> 8).unwrap_or(1)
@@ -70,6 +73,8 @@ struct Review {
     before: Song,
     after: Song,
     text: String,
+    /// Came from Glitchify, so pressing it again replaces this one.
+    dice: bool,
 }
 
 struct App {
@@ -94,6 +99,15 @@ struct App {
     settled: Song,
     changed: Option<Instant>,
     undo: Vec<Song>,
+    /// What Undo took back.
+    forward: Vec<Song>,
+    /// The value being painted while the mouse is down.
+    /// With it, the last cell painted, so quick strokes leave no holes.
+    brush: Option<(char, usize)>,
+    /// Chosen effect and sound for the two beat tracks.
+    pens: [char; 2],
+    /// A copied pattern.
+    clip: Option<Part>,
 
     render: Option<Arc<Render>>,
     version: u64,
@@ -287,8 +301,34 @@ fn toggle(ui: &mut egui::Ui, on: bool, text: impl Into<egui::WidgetText>) -> egu
     ui.add(egui::Button::selectable(on, text).frame_when_inactive(true))
 }
 
+/// Things to do to one row of the grid.
+fn row_tools(ui: &mut egui::Ui, pattern: &mut String, tuned: bool) {
+    let c: Vec<char> = pattern.chars().collect();
+    let n = c.len();
+    let mut dice = crate::arrange::Rng(fresh_seed());
+    let mut set = |ui: &mut egui::Ui, name: &str, tip: &str, make: &mut dyn FnMut() -> Vec<char>| {
+        if ui.button(name).on_hover_text(tip).clicked() {
+            *pattern = make().into_iter().collect();
+        }
+    };
+    set(ui, "Shift left", "Move everything one step earlier", &mut || (0..n).map(|i| c[(i + 1) % n]).collect());
+    set(ui, "Shift right", "Move everything one step later", &mut || (0..n).map(|i| c[(i + n - 1) % n]).collect());
+    set(ui, "Reverse", "Play it back to front", &mut || c.iter().rev().copied().collect());
+    set(ui, "Repeat first half", "Copy steps 1 to 8 over the rest", &mut || (0..n).map(|i| c[i % (n / 2)]).collect());
+    set(ui, "Double time", "Squeeze it in twice", &mut || (0..n).map(|i| c[i * 2 % n]).collect());
+    set(ui, "Mutate", "Change a few steps at random", &mut || {
+        let mut v = c.clone();
+        for _ in 0..3 {
+            let i = dice.below(n);
+            v[i] = if v[i] != '.' { '.' } else if tuned { ['1', '3', '5', '8'][dice.below(4)] } else { ['x', 'x', 'x', '2', '3'][dice.below(5)] };
+        }
+        v
+    });
+    set(ui, "Clear", "Silence this row", &mut || vec!['.'; n]);
+}
+
 fn choice(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[&str], width: f32) {
-    egui::ComboBox::from_id_salt(id).selected_text(capital(value)).width(width).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).selected_text(capital(value)).width(width).height(500.0).show_ui(ui, |ui| {
         for o in options {
             ui.selectable_value(value, o.to_string(), capital(o));
         }
@@ -333,6 +373,10 @@ impl App {
             library: store::songs(),
             changed: None,
             undo: Vec::new(),
+            forward: Vec::new(),
+            brush: None,
+            pens: ['s', 'b'],
+            clip: None,
             render: None,
             version: 0,
             rendering: false,
@@ -406,7 +450,7 @@ impl App {
     /// Offer to keep or undo whatever just changed.
     fn review_from(&mut self, before: Song) {
         match edit::describe(&before, &self.song) {
-            Some(text) => self.review = Some(Review { before, after: self.song.clone(), text }),
+            Some(text) => self.review = Some(Review { before, after: self.song.clone(), text, dice: false }),
             None => self.say("Nothing changed. Try again, or word it differently.", false),
         }
     }
@@ -482,8 +526,9 @@ impl App {
         self.version += 1;
         self.rendering = true;
         let (tx, ctx, version, song) = (self.tx.clone(), ctx.clone(), self.version, self.song.clone());
+        let last = self.render.clone();
         std::thread::spawn(move || {
-            let r = synth::render(&song).map(Arc::new);
+            let r = synth::render_from(&song, last.as_deref()).map(Arc::new);
             let _ = tx.send(Msg::Rendered(version, r));
             ctx.request_repaint();
         });
@@ -499,6 +544,7 @@ impl App {
         self.path = path;
         self.review = None;
         self.undo.clear();
+        self.forward.clear();
         self.changed = None;
         self.looping = false;
         self.render_now(ctx);
@@ -554,6 +600,9 @@ impl App {
                         }
                     }
                     if self.job == Some(Job::Whole) {
+                        if self.style == "glitchcore" {
+                            self.song.glitchify(fresh_seed());
+                        }
                         // The song is only finished now, so this is when it plays, from the top.
                         // If someone is already listening to the music, leave them be.
                         if edited {
@@ -724,15 +773,20 @@ impl App {
             let busy = self.job.is_some();
             let mut open: Option<Option<PathBuf>> = None;
             let mut remove = None;
+            let mut copy = None;
             for (p, title) in &self.library {
                 let current = self.path.as_ref() == Some(p);
                 let r = ui
                     .add_enabled(!busy, egui::Button::selectable(current, title).truncate())
-                    .on_hover_text("Click to open, right-click to remove");
+                    .on_hover_text("Click to open, right-click to duplicate or remove");
                 if r.clicked() && !current {
                     open = Some(Some(p.clone()));
                 }
                 r.context_menu(|ui| {
+                    if ui.button("Duplicate").clicked() {
+                        copy = Some(p.clone());
+                        ui.close();
+                    }
                     if ui.button("Remove from the list").clicked() {
                         remove = Some(p.clone());
                         ui.close();
@@ -754,6 +808,21 @@ impl App {
                     }
                 }
             }
+            if let Some(p) = copy {
+                self.save(); // so the copy has the latest edits
+                let made = std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| Song::load(&t)).and_then(|mut s| {
+                    s.title = format!("{} copy", s.title).chars().take(60).collect();
+                    let to = store::new_path(&s);
+                    store::save_song(&to, &s).map(|_| (s, to))
+                });
+                match made {
+                    Ok((s, to)) => {
+                        self.open_song(s, Some(to), &ctx);
+                        self.library = store::songs();
+                    }
+                    Err(e) => self.say(format!("Couldn't copy it: {e}"), true),
+                }
+            }
             if let Some(p) = remove {
                 match store::remove_song(&p) {
                     Ok(()) => {
@@ -770,11 +839,39 @@ impl App {
         });
     }
 
+    /// Play one sound, unless the song is already playing.
+    fn hear(&self, what: Taste) {
+        if !self.player.playing() {
+            self.player.taste(synth::taste(&self.song, what));
+        }
+    }
+
+    /// Step back or forward through edits.
+    fn travel(&mut self, back: bool, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        // an edit that hasn't settled yet counts as a step of its own
+        if self.song != self.settled {
+            self.forward.clear();
+            self.undo.push(std::mem::replace(&mut self.settled, self.song.clone()));
+        }
+        let (from, to) = if back { (&mut self.undo, &mut self.forward) } else { (&mut self.forward, &mut self.undo) };
+        let Some(s) = from.pop() else { return };
+        to.push(std::mem::replace(&mut self.song, s.clone()));
+        self.review = None;
+        self.settled = s;
+        self.changed = None;
+        self.save();
+        self.render_now(ctx);
+    }
+
     fn mixer(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.label(RichText::new("Mix").heading());
         let labels = [None, Some(KITS), Some(BASSES), Some(CHORDS), Some(LEADS)];
         let mut redo = None;
+        let mut hear = None;
         for lane in 0..5 {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(LANES[lane]).color(THREAD[lane]).strong());
@@ -784,7 +881,7 @@ impl App {
                     let can = self.job.is_none() && self.server.is_some() && !self.song.locks[lane];
                     let what = LANES[lane].to_lowercase();
                     if ui
-                        .add_enabled(can, egui::Button::new(RichText::new("Redo").small()))
+                        .add_enabled(can, egui::Button::new(RichText::new("New").small()))
                         .on_hover_text(if lane == 0 { "Have the AI write a new tune. The words stay.".into() } else { format!("Have the AI write new {what}. Everything else stays.") })
                         .on_disabled_hover_text(if self.song.locks[lane] { "Unlock it first" } else { "Needs a connected model that isn't busy" })
                         .clicked()
@@ -817,7 +914,19 @@ impl App {
                     3 => &mut s.chords,
                     _ => &mut s.lead,
                 };
+                let was = value.clone();
                 choice(ui, LANES[lane], value, labels[lane].unwrap_or(VOICES), 86.0);
+                if *value != was {
+                    // hear what you picked
+                    let bass = root_above(&self.song, 40);
+                    hear = match lane {
+                        1 => Some(Taste::Kit),
+                        2 => Some(Taste::Bass(bass)),
+                        3 => Some(Taste::Chord(1)),
+                        4 => Some(Taste::Lead(bass + 24)),
+                        _ => None,
+                    };
+                }
                 ui.spacing_mut().slider_width = ui.available_width() - 4.0;
                 ui.visuals_mut().selection.bg_fill = THREAD[lane].gamma_multiply(0.75);
                 ui.add(egui::Slider::new(&mut self.song.mix.volume[lane], 0.0..=1.5).show_value(false))
@@ -829,6 +938,9 @@ impl App {
             ui.painter().rect_filled(r, 0.0, PANEL);
             let peak = (self.player.peak(lane) * 1.6).min(1.0);
             ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * peak, 3.0)), 0.0, THREAD[lane]);
+        }
+        if let Some(t) = hear {
+            self.hear(t);
         }
         if let Some(k) = redo {
             let ctx = ui.ctx().clone();
@@ -855,7 +967,7 @@ impl App {
             ui.spacing_mut().slider_width = 70.0;
             ui.add(egui::Slider::new(&mut v.bits, 1..=16).suffix(" bit"));
             ui.end_row();
-            ui.label("Dirt").on_hover_text("Distortion on the drums, bass and lead");
+            ui.label("Dirt").on_hover_text("Distortion on the drums and bass");
             ui.add(egui::Slider::new(&mut self.song.sounds.grit, 0..=10));
             ui.end_row();
         });
@@ -916,6 +1028,13 @@ impl App {
                 p.text(r.right_top() + Vec2::new(-7.0, 3.0), Align2::RIGHT_TOP, "own pattern", FontId::proportional(11.5), FADED);
             }
             p.rect_filled(cloth, 0.0, GROUND);
+            // where the glitch track and the sound effects strike
+            for (track, y, c) in [(&self.song.sections[i].beats, -5.0, THREAD[0]), (&self.song.sections[i].sounds, -3.0, THREAD[1])] {
+                for (b, _) in track.chars().enumerate().filter(|(_, c)| *c != '.') {
+                    let at = Pos2::new(cloth.left() + (b * 4) as f32 * cell, cloth.top() + y);
+                    p.rect_filled(Rect::from_min_size(at, Vec2::new((4.0 * cell - 1.0).max(1.0), 2.0)), 0.0, c);
+                }
+            }
             for bar in 1..steps / STEPS {
                 let bx = cloth.left() + (bar * STEPS) as f32 * cell;
                 p.vline(bx, cloth.y_range(), Stroke::new(1.0_f32, PANEL));
@@ -987,31 +1106,6 @@ impl App {
         if self.review.as_ref().is_some_and(|r| sound(&r.after) != sound(&self.song)) {
             self.review = None;
         }
-        let mut answer = None;
-        if let Some(r) = &self.review {
-            egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32, THREAD[4])).corner_radius(3).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Put it back").clicked() {
-                            answer = Some(false);
-                        }
-                        if ui.button("Keep").clicked() {
-                            answer = Some(true);
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(&r.text).truncate()).on_hover_text(&r.text);
-                        });
-                    });
-                });
-            });
-        }
-        if let (Some(keep), Some(r)) = (answer, self.review.take_if(|_| answer.is_some())) {
-            if !keep {
-                let title = self.song.title.clone();
-                let locks = self.song.locks;
-                self.song = Song { title, locks, ..r.before };
-            }
-        }
         let mut plan = edit::plan(&self.request, &self.song, self.selected, self.reach);
         ui.add_enabled_ui(self.job.is_none(), |ui| {
             ui.horizontal(|ui| {
@@ -1044,8 +1138,38 @@ impl App {
                 });
             });
         });
+        // This strip is always the same height, so nothing below it moves
+        // under the mouse when a message comes or goes.
+        let (strip, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(strip));
+        let mut answer = None;
+        if let Some(r) = &self.review {
+            egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32, THREAD[4])).corner_radius(3).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Put it back").clicked() {
+                            answer = Some(false);
+                        }
+                        if ui.button("Keep").clicked() {
+                            answer = Some(true);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(&r.text).truncate()).on_hover_text(&r.text);
+                        });
+                    });
+                });
+            });
+        }
+        let showing = self.review.is_some();
+        if let (Some(keep), Some(r)) = (answer, self.review.take_if(|_| answer.is_some())) {
+            if !keep {
+                let title = self.song.title.clone();
+                let locks = self.song.locks;
+                self.song = Song { title, locks, ..r.before };
+            }
+        }
         match &plan {
-            _ if self.job.is_some() || self.request.trim().is_empty() => {}
+            _ if showing || self.job.is_some() || self.request.trim().is_empty() => {}
             Ok(p) => {
                 let mut what: Vec<String> = p.fields.iter().map(|f| f.to_string()).collect();
                 what.extend(p.settings.iter().map(|s| match *s { "bpm" => "tempo".into(), "grit" => "dirt".into(), s => s.to_string() }));
@@ -1064,11 +1188,17 @@ impl App {
                 if !p.sprinkle.is_empty() {
                     what.push("effects on a few words".into());
                 }
+                if !p.scatter.is_empty() {
+                    what.push("glitch track".into());
+                }
+                if p.glitchify {
+                    what.push("glitches, sound effects, drum rolls and vocal effects".into());
+                }
                 if !p.chop.is_empty() {
                     what.push("vocals into chops".into());
                 }
                 let text = format!("Can change: {}. Where: {}.", what.join(", "), p.place_text(&self.song));
-                ui.label(RichText::new(text).small().color(FADED));
+                ui.add(egui::Label::new(RichText::new(&text).small().color(FADED)).truncate()).on_hover_text(&text);
             }
             Err(e) => {
                 ui.label(RichText::new(e).small().color(THREAD[1]));
@@ -1090,7 +1220,16 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.label(RichText::new(capital(role.name())).heading());
-            ui.label(RichText::new(format!("{} bars", role.bars())).color(FADED));
+            let mut bars = self.song.sections[i].bars();
+            egui::ComboBox::from_id_salt("bars").selected_text(format!("{bars} bars")).width(76.0).show_ui(ui, |ui| {
+                for n in LENGTHS {
+                    ui.selectable_value(&mut bars, n, format!("{n} bars"));
+                }
+            });
+            if bars != self.song.sections[i].bars() {
+                self.song.sections[i].length = Some(bars);
+                self.song.sanitize();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // new words are addressed to a section by its place, so hold still
                 if self.job.is_some() {
@@ -1118,6 +1257,8 @@ impl App {
         if i >= self.song.sections.len() || self.song.sections[i].role != role {
             return; // it just moved; draw it properly next frame
         }
+        self.beat_tracks(ui, i);
+        ui.add_space(4.0);
         ui.columns(2, |cols| {
             let ui = &mut cols[0];
             let mut text = self.song.sections[i].lyrics.join("\n");
@@ -1172,7 +1313,7 @@ impl App {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Glitch").color(THREAD[0]));
+            ui.label(RichText::new("Words").color(THREAD[0])).on_hover_text("Click a word below to give it effects");
             if worded {
                 if toggle(ui, chopped, RichText::new("Chop it up").small())
                     .on_hover_text("Play the words like a sampler instead of singing them")
@@ -1276,11 +1417,33 @@ impl App {
             {
                 self.song.sections[index].own = Some(self.song.parts[which].clone());
             }
-            let note = if own { "Edits stay in this section".to_string() } else { format!("Edits change {shared}") };
-            ui.add(egui::Label::new(RichText::new(note).small().color(FADED)).truncate());
+            if ui.button(RichText::new("Copy").small()).on_hover_text("Copy this pattern").clicked() {
+                self.clip = Some(self.song.part_of(index).clone());
+            }
+            if ui
+                .add_enabled(self.clip.is_some(), egui::Button::new(RichText::new("Paste").small()))
+                .on_hover_text("Replace this pattern with the copied one")
+                .on_disabled_hover_text("Copy a pattern first")
+                .clicked()
+            {
+                if let Some(p) = self.clip.clone() {
+                    match &mut self.song.sections[index].own {
+                        Some(own) => *own = p,
+                        None => self.song.parts[which] = p,
+                    }
+                }
+            }
         });
+        if !own {
+            let shared = edit::place_label(&self.song, &edit::Place::Shared(which));
+            ui.label(RichText::new(format!("Edits change {shared}.")).small().color(FADED));
+        }
         let own = self.song.sections[index].own.is_some();
         let names: Vec<String> = (1..=7).map(|d| chord_name(&self.song, d)).collect();
+        let (bass_root, lead_root) = (root_above(&self.song, 28), root_above(&self.song, 60));
+        let tuning: Vec<i32> = (0..=20).map(|d| self.song.degree(d)).collect();
+        let mut hear: Option<Taste> = None;
+        let mut brush = self.brush;
         let now = self.step_now();
         let playing_here = self.player.playing()
             && self
@@ -1301,7 +1464,9 @@ impl App {
                     .width(52.0)
                     .show_ui(ui, |ui| {
                         for (d, name) in names.iter().enumerate() {
-                            ui.selectable_value(c, d as i32 + 1, name);
+                            if ui.selectable_value(c, d as i32 + 1, name).clicked() {
+                                hear = Some(Taste::Chord(d as i32 + 1));
+                            }
                         }
                     });
             }
@@ -1317,10 +1482,9 @@ impl App {
         ];
         ui.spacing_mut().item_spacing.y = 2.0;
         for (name, lane, pattern) in rows {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(LABEL + cell * 16.0, 19.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(LABEL + cell * 16.0, 19.0), Sense::click_and_drag());
             let tuned = lane != 1;
             let p = ui.painter();
-            p.text(r.left_center(), Align2::LEFT_CENTER, name, FontId::proportional(13.0), THREAD[lane]);
             let mut chars: Vec<char> = pattern.chars().collect();
             let hover = resp
                 .hover_pos()
@@ -1345,27 +1509,73 @@ impl App {
                 if hover == Some(s) {
                     p.rect_stroke(q, 2.0, Stroke::new(1.0_f32, WOOL), egui::StrokeKind::Inside);
                 }
-                if on && tuned {
+                if on && (tuned || *c != 'x') {
                     p.text(q.center(), Align2::CENTER_CENTER, c, FontId::proportional(12.5), GROUND);
                 }
             }
+            let (pressed, down, erase, shift) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_down(), i.modifiers.shift));
+            let mut touched = false;
             if let Some(s) = hover {
                 let c = &mut chars[s];
-                if resp.secondary_clicked() {
+                if erase && resp.contains_pointer() {
                     *c = '.';
-                } else if resp.clicked() {
-                    *c = match (*c, tuned) {
-                        ('.', false) => 'x',
-                        ('.', true) => '1',
-                        (_, false) | ('9', true) => '.',
-                        (d, true) => (d as u8 + 1) as char,
+                } else if !tuned && shift && pressed && resp.contains_pointer() {
+                    // rolls: 2, 3 or 4 hits in one step
+                    *c = match *c {
+                        '2' => '3',
+                        '3' => '4',
+                        '4' => 'x',
+                        _ => '2',
                     };
+                    touched = true;
+                } else if !tuned && !shift && pressed && resp.contains_pointer() {
+                    // press sets, and dragging on paints the same thing
+                    *c = if *c == '.' { 'x' } else { '.' };
+                    brush = Some((*c, s));
+                    touched = *c != '.';
+                } else if !tuned && down && resp.is_pointer_button_down_on() {
+                    if let Some((b, from)) = brush {
+                        chars[from.min(s)..=from.max(s)].fill(b);
+                        brush = Some((b, s));
+                    }
+                } else if tuned && resp.clicked() && shift {
+                    *c = match *c {
+                        '.' => '9',
+                        '1' => '.',
+                        d => (d as u8 - 1) as char,
+                    };
+                    touched = *c != '.';
+                } else if tuned && resp.clicked() {
+                    touched = *c != '9';
+                    *c = match (*c, tuned) {
+                        ('9', _) => '.',
+                        ('.', _) => '1',
+                        (d, _) => (d as u8 + 1) as char,
+                    };
+                }
+                if touched {
+                    let d = chars[s].to_digit(10).unwrap_or(1) as usize;
+                    hear = Some(match name {
+                        "Hat" => Taste::Drum(Drum::Hat),
+                        "Snare" => Taste::Drum(Drum::Snare),
+                        "Kick" => Taste::Drum(Drum::Kick),
+                        "Bass" => Taste::Bass(bass_root + tuning[d]),
+                        _ => Taste::Lead(lead_root + tuning[d]),
+                    });
                 }
                 *pattern = chars.into_iter().collect();
             }
-            if tuned {
-                resp.on_hover_text("Click to go up a note. Right-click to clear.");
-            }
+            // the name is a menu of things to do to the whole row
+            let label = Rect::from_min_size(r.min, Vec2::new(LABEL - 4.0, r.height()));
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.spacing_mut().button_padding = Vec2::ZERO;
+            let tag = ui.put(label, egui::Button::new(RichText::new(name).size(13.0).color(THREAD[lane])).frame(false)).on_hover_text("Click for row tools");
+            egui::Popup::menu(&tag).show(|ui| row_tools(ui, pattern, tuned));
+            resp.on_hover_text(if tuned {
+                "Click to go up a note, Shift-click to go down. Right-click clears."
+            } else {
+                "Click or drag to paint. Shift-click for a roll of 2, 3 or 4. Right-click clears."
+            });
         }
         // the tune Zack follows
         ui.add_space(3.0);
@@ -1390,6 +1600,140 @@ impl App {
             }
         }
         resp.on_hover_text("The shape Zack sings across each line. Drag to redraw it.");
+        self.brush = brush.filter(|_| ui.input(|i| i.pointer.primary_down()));
+        if let Some(t) = hear {
+            self.hear(t);
+        }
+    }
+
+    /// The two rows of beats over a section: effects on the whole mix, and
+    /// one-shot sounds.
+    fn beat_tracks(&mut self, ui: &mut egui::Ui, i: usize) {
+        let n = self.song.sections[i].bars() * 4;
+        let now = self.step_now() - (self.song.starts()[i] * 16) as f64;
+        let playing = self.player.playing();
+        let mut hear = None;
+        let mut brush = self.brush;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for row in 0..2 {
+            // (letter, name, tip)
+            let all: Vec<(char, &str, &str)> =
+                if row == 0 { fx::BEATS.iter().map(|b| (b.0, b.2, b.3)).collect() } else { fx::SOUNDS.to_vec() };
+            let colour = THREAD[if row == 0 { 0 } else { 1 }];
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add_sized([44.0, 22.0], egui::Label::new(RichText::new(["Glitch", "Sounds"][row]).size(13.0).color(colour)));
+                let pen = self.pens[row];
+                let name = all.iter().find(|a| a.0 == pen).map_or("", |a| a.1);
+                egui::ComboBox::from_id_salt(("pen", row)).selected_text(name).width(108.0).height(380.0).show_ui(ui, |ui| {
+                    for (c, name, tip) in &all {
+                        if ui.selectable_value(&mut self.pens[row], *c, *name).on_hover_text(*tip).clicked() && row == 1 {
+                            hear = Some(Taste::Effect(*c));
+                        }
+                    }
+                });
+                let track = if row == 0 { &mut self.song.sections[i].beats } else { &mut self.song.sections[i].sounds };
+                let mut cells: Vec<char> = track.chars().collect();
+                cells.resize(n, '.');
+                let w = (ui.available_width() - 2.0) / n as f32;
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(w * n as f32, 24.0), Sense::click_and_drag());
+                let hover = resp
+                    .hover_pos()
+                    .map(|h| ((h.x - r.left()) / w).floor())
+                    .filter(|b| (0.0..n as f32).contains(b))
+                    .map(|b| b as usize);
+                let p = ui.painter();
+                for (b, c) in cells.iter().enumerate() {
+                    // a wider gap between bars
+                    let gap = if b % 4 == 3 { 3.0 } else { 1.5 };
+                    let q = Rect::from_min_size(Pos2::new(r.left() + b as f32 * w, r.top()), Vec2::new((w - gap).max(2.0), 24.0));
+                    let here = playing && now >= (b * 4) as f64 && now < (b * 4 + 4) as f64;
+                    let fill = match (*c != '.', here) {
+                        (true, true) => WOOL,
+                        (true, false) => colour,
+                        (false, true) => Color32::from_rgb(0x6a, 0x54, 0x79),
+                        _ if b / 4 % 2 == 0 => RAISED,
+                        _ => PANEL,
+                    };
+                    p.rect_filled(q, 2.0, fill);
+                    if hover == Some(b) {
+                        p.rect_stroke(q, 2.0, Stroke::new(1.0_f32, WOOL), egui::StrokeKind::Inside);
+                    }
+                    if *c != '.' && w > 9.0 {
+                        let mark = all.iter().find(|a| a.0 == *c).map_or("", |a| &a.1[..if w > 13.0 { 2 } else { 1 }]);
+                        p.text(q.center(), Align2::CENTER_CENTER, mark, FontId::proportional(if w > 17.0 { 11.5 } else { 10.0 }), GROUND);
+                    }
+                }
+                let (pressed, down, erase) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.secondary_down()));
+                if let (Some(b), true) = (hover, resp.contains_pointer()) {
+                    let old = cells[b];
+                    if erase {
+                        cells[b] = '.';
+                    } else if pressed {
+                        cells[b] = if old == pen { '.' } else { pen };
+                        brush = Some((cells[b], b));
+                        if row == 1 && cells[b] != '.' {
+                            hear = Some(Taste::Effect(pen));
+                        }
+                    } else if down && resp.is_pointer_button_down_on() {
+                        if let Some((c, from)) = brush {
+                            cells[from.min(b)..=from.max(b)].fill(c);
+                            brush = Some((c, b));
+                        }
+                    }
+                    if erase || pressed || down {
+                        *track = fit(&cells.iter().collect::<String>(), n, &all.iter().map(|a| a.0).collect::<String>());
+                    }
+                }
+                let tip = match hover.map(|b| cells[b]).and_then(|c| all.iter().find(|a| a.0 == c)) {
+                    Some((_, name, tip)) => format!("{name}: {tip}"),
+                    None => "Click or drag to paint, one cell per beat. Right-click clears.".to_string(),
+                };
+                resp.on_hover_text(tip);
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_space(50.0);
+            if ui.button(RichText::new("Roll the dice").small()).on_hover_text("Random glitches for this section").clicked() {
+                self.song.scatter(i, 0.6, fresh_seed());
+            }
+            let s = &mut self.song.sections[i];
+            if ui.add_enabled(!s.beats.is_empty() || !s.sounds.is_empty(), egui::Button::new(RichText::new("Clear").small())).clicked() {
+                s.beats.clear();
+                s.sounds.clear();
+            }
+            if toggle(ui, !s.spare_vocals, RichText::new("Vocals too").small()).on_hover_text("Whether the glitch track hits Zack as well as the band").clicked() {
+                s.spare_vocals = !s.spare_vocals;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let b = egui::Button::new(RichText::new("Glitchify the whole song").small()).fill(Color32::from_rgb(0xc2, 0x25, 0x59));
+                if ui
+                    .add_enabled(self.job.is_none(), b)
+                    .on_hover_text("Glitches, sound effects, drum rolls and vocal effects everywhere.\nClick again for a different roll. Locked lanes keep their notes and words.")
+                    .clicked()
+                {
+                    // rolling again starts from the song as it was, not on top of the last roll
+                    let before = match self.review.take() {
+                        Some(r) if r.after == self.song && r.dice => r.before,
+                        _ => self.song.clone(),
+                    };
+                    self.song = Song { mix: self.song.mix.clone(), locks: self.song.locks, ..before.clone() };
+                    self.song.glitchify(fresh_seed());
+                    self.review_from(before);
+                    if let Some(r) = &mut self.review {
+                        r.dice = true;
+                        r.text = "Glitched the whole song. Press again for another roll.".into();
+                    }
+                }
+            });
+        });
+        if self.brush != brush {
+            self.brush = brush;
+        }
+        if let Some(t) = hear {
+            self.hear(t);
+        }
     }
 
     fn song_details(&mut self, ui: &mut egui::Ui) {
@@ -1399,20 +1743,17 @@ impl App {
                     .font(title_font(32.0))
                     .frame(false)
                     .char_limit(60)
-                    .desired_width((ui.available_width() - 380.0).max(160.0)),
+                    .desired_width((ui.available_width() - 445.0).max(140.0)),
             )
             .on_hover_text("Click to rename");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.undo.is_empty() && self.job.is_none(), egui::Button::new("Undo")).clicked() {
-                    if let Some(s) = self.undo.pop() {
-                        self.review = None;
-                        self.song = s.clone();
-                        self.settled = s;
-                        self.changed = None;
-                        self.save();
-                        let ctx = ui.ctx().clone();
-                        self.render_now(&ctx);
-                    }
+                let ctx = ui.ctx().clone();
+                let free = self.job.is_none();
+                if ui.add_enabled(!self.forward.is_empty() && free, egui::Button::new("Redo")).on_hover_text("Ctrl+Shift+Z").clicked() {
+                    self.travel(false, &ctx);
+                }
+                if ui.add_enabled(!self.undo.is_empty() && free, egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
+                    self.travel(true, &ctx);
                 }
                 let scales: Vec<&str> = SCALES.iter().map(|s| s.0).collect();
                 choice(ui, "scale", &mut self.song.scale, &scales, 112.0);
@@ -1565,13 +1906,14 @@ impl App {
             let busy = ctx.input(|i| i.pointer.any_down() || i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
             if busy || self.changed.is_none() {
                 self.changed = Some(Instant::now());
-            } else if self.changed.is_some_and(|t| t.elapsed() > Duration::from_millis(400)) {
+            } else if self.changed.is_some_and(|t| t.elapsed() > Duration::from_millis(250)) {
                 let sound = |s: &Song| Song { mix: Mix::default(), locks: [false; 5], prompt: String::new(), ..s.clone() };
                 let audible = sound(&self.song) != sound(&self.settled);
                 if self.path.is_none() {
                     // editing the built-in song makes it yours
                     self.path = Some(store::new_path(&self.song));
                 }
+                self.forward.clear();
                 self.undo.push(std::mem::replace(&mut self.settled, self.song.clone()));
                 if self.undo.len() > 60 {
                     self.undo.remove(0);
@@ -1599,6 +1941,19 @@ impl App {
             Some((*b as f64 * 16.0 * step, (b + s.bars()) as f64 * 16.0 * step))
         });
         self.player.repeat(range.flatten());
+        // text boxes have their own undo; a button that happens to have focus doesn't count
+        let typing = ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if !typing {
+            // go by the modifiers of the key press itself, so quick taps count
+            use egui::Modifiers as M;
+            let (again, back) = ctx.input_mut(|i| {
+                let again = i.consume_key(M::COMMAND | M::SHIFT, Key::Z) || i.consume_key(M::COMMAND, Key::Y);
+                (again, i.consume_key(M::COMMAND, Key::Z))
+            });
+            if back || again {
+                self.travel(back, ctx);
+            }
+        }
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Space)) {
             self.player.play(!self.player.playing() && self.render.is_some());
         }
@@ -1625,7 +1980,6 @@ impl eframe::App for App {
                 self.cloth(ui);
                 ui.add_space(6.0);
                 self.request_bar(ui);
-                ui.add_space(6.0);
                 self.section_editor(ui);
             });
         });

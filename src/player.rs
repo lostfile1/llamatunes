@@ -16,6 +16,8 @@ struct Shared {
     peaks: [AtomicU32; 5],
     /// Loop this frame range, when end > start.
     range: [AtomicU64; 2],
+    /// A one-off sound, and how far into it we are.
+    taste: Mutex<Option<(Vec<f32>, f64)>>,
 }
 
 pub struct Player {
@@ -38,6 +40,13 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
         config,
         move |out: &mut [T], _| {
             let render = sh.render.try_lock().ok().and_then(|r| r.clone());
+            let mut taste = sh.taste.try_lock().ok();
+            let mut extra = || -> f32 {
+                let Some((s, p)) = taste.as_mut().and_then(|t| t.as_mut()) else { return 0.0 };
+                let x = s.get(*p as usize).copied().unwrap_or(0.0);
+                *p += ratio;
+                x
+            };
             let Some(r) = render else {
                 out.fill(T::from_sample(0.0));
                 return;
@@ -56,6 +65,8 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
                         pos = 0.0;
                     }
                     frame.fill(T::from_sample(0.0));
+                    let x = T::from_sample(extra());
+                    frame.iter_mut().take(2).for_each(|c| *c = x);
                     continue;
                 }
                 let t = (pos - i as f64) as f32;
@@ -73,7 +84,8 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
                     l += a;
                     rr += b;
                 }
-                let (l, rr) = (master(l) * level, master(rr) * level);
+                let x = extra();
+                let (l, rr) = (master(l) * level + x, master(rr) * level + x);
                 if channels == 1 {
                     frame[0] = T::from_sample(0.5 * (l + rr));
                 } else {
@@ -137,6 +149,11 @@ impl Player {
 
     pub fn play(&self, on: bool) {
         self.shared.playing.store(on && self.stream.is_some(), Relaxed);
+    }
+
+    /// Play a short sound once, over whatever else is going on.
+    pub fn taste(&self, sound: Vec<f32>) {
+        *self.shared.taste.lock().unwrap() = Some((sound, 0.0));
     }
 
     pub fn frame(&self) -> f64 {

@@ -72,17 +72,42 @@ The line under the box shows what a request can touch before you send it. The
 model can't change anything else. Afterwards, **Keep** it or **Put it back**.
 Vague requests are hit and miss with small models; naming the instrument helps.
 
-**One part at a time.** **Redo** next to an instrument rewrites just that one.
+**One part at a time.** **New** next to an instrument rewrites just that one.
 **Lock** the ones you like and press **New music** to replace the rest. While
 anything is locked, the key and tempo stay put too. **Rewrite these** and **New
 words** do the same for lyrics.
 
-**Undo** steps back through all of it, until you open another song or quit.
+**The grid.** Drag to paint drums, Shift-click a drum for a fast roll of 2, 3 or
+4, right-click to clear. Bass and lead go up a note per click and down with
+Shift. Click a row's name to shift, reverse, repeat, double or mutate it. **Copy**
+and **Paste** move a whole pattern between sections, and a section can be 2, 4, 8
+or 16 bars long. While the song is stopped, you hear each sound as you pick it.
+
+**Undo** (Ctrl+Z) and **Redo** (Ctrl+Shift+Z) step through all of it, until you
+open another song or quit. To try something risky, right-click a song in the
+list and duplicate it.
+
+## Glitch it
+
+**Glitchify the whole song** rolls the dice on everything below at once. Press it
+again for a different roll, then keep it or put it back. Locked lanes keep their
+notes and words. Songs written in the Glitchcore style come out glitched already.
+
+Above each section's words are two rows, one cell per beat:
+
+- **Glitch** hits the whole mix: stutter, roll, reverse, gate, tape stop,
+  scratch, freeze, double speed, half speed, crush, ring, drop out. Turn off
+  **Vocals too** to leave Zack alone.
+- **Sounds** drops in effects: boom, impact, zap, blips, static, glass, rewind,
+  siren, riser, faller. They play with the drums, so the Drums fader moves them.
+
+Pick one, then click or drag. **Roll the dice** fills in just this section. Typing
+`glitch the beat in the drop` does the same.
 
 ## Glitch the vocals
 
 Under the lyrics, click any word to give it effects: stutter, roll, reverse,
-gate, octave up or down, tape stop, crush. They stack, and they always stay on
+gate, octave up or down, tape stop, crush, freeze, scratch, ring, echo. They stack, and they always stay on
 the beat.
 
 - **Surprise me** throws effects at a few words.
@@ -93,11 +118,18 @@ the beat.
 
 If Zack mispronounces a word, spell it the way it sounds.
 
+## Drum kits
+
+Punchy, 808, 909, trap, electro, garage, breaks, jungle, acoustic, lofi, gabber,
+industrial and chip. Garage and lofi swing. Everything is synthesized, so there
+are no samples to download.
+
 ## Without the window
 
 ```sh
 llamatunes --write "a llama in space" --style breakcore -o space.wav
 llamatunes --render song.json -o song.wav
+llamatunes --render song.json --glitch -o glitched.wav
 llamatunes --help
 ```
 
@@ -110,6 +142,7 @@ llamatunes --help
 | `src/edit.rs` | Works out what a typed request may change, and applies it |
 | `src/arrange.rs` | Sections, fills and build-ups; fits syllables to the beat |
 | `src/synth.rs` | Drums, bass, chords, lead, effects, and Zack |
+| `src/fx.rs` | Glitches, sound effects, Glitchify |
 | `src/player.rs`, `src/midi.rs` | Live mixing and playback; MIDI export |
 | `src/app.rs` | The window |
 

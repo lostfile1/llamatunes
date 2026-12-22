@@ -4,6 +4,7 @@
 mod app;
 mod arrange;
 mod edit;
+mod fx;
 mod llm;
 mod midi;
 mod player;
@@ -25,15 +26,17 @@ const HELP: &str = "LlamaTunes - a local model writes the song, Zack sings it
   llamatunes --render SONG.json -o OUT.wav
   llamatunes --demo -o OUT.wav            the built-in song, no model needed
 
+Add --glitch to any of these to Glitchify the song.
+
 Options for --write:
   --style \"GENRE\"   --length short|medium|long   --server URL   --model NAME
 
-Next to OUT.wav you also get OUT.mid and, unless you used --render, OUT.json.";
+Next to OUT.wav you also get OUT.mid and, for new or glitched songs, OUT.json.";
 
 fn command_line(args: &[String]) -> Result<(), String> {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let has = |name: &str| args.iter().any(|a| a == name);
-    let song = if let Some(prompt) = value("--write") {
+    let mut song = if let Some(prompt) = value("--write") {
         let settings = store::Settings::load();
         let url = value("--server").unwrap_or(settings.server);
         let model = value("--model").unwrap_or(settings.model);
@@ -61,11 +64,14 @@ fn command_line(args: &[String]) -> Result<(), String> {
         Song::demo()
     };
     let out = PathBuf::from(value("-o").ok_or("Say where to write it with -o OUT.wav")?);
+    if has("--glitch") {
+        song.glitchify(app::fresh_seed());
+    }
     let r = synth::render(&song)?;
     let save = |p: &Path, d: &[u8]| std::fs::write(p, d).map_err(|e| format!("{}: {e}", p.display()));
     save(&out, &synth::wav(&r.mix(std::array::from_fn(|i| song.mix.gain(i)))))?;
     save(&out.with_extension("mid"), &midi::write(&song, &r.score))?;
-    if !has("--render") {
+    if !has("--render") || has("--glitch") {
         save(&out.with_extension("json"), song.to_json().as_bytes())?;
     }
     eprintln!("Wrote {} ({:.0} seconds)", out.display(), r.seconds());

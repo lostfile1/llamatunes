@@ -41,6 +41,10 @@ pub struct Plan {
     pub effects: Vec<(usize, usize, usize, Chop)>,
     /// Sections to scatter effects over.
     pub sprinkle: Vec<usize>,
+    /// Sections whose glitch track gets rolled.
+    pub scatter: Vec<usize>,
+    /// Glitch the whole song.
+    pub glitchify: bool,
     /// Sections to chop up like a sampler.
     pub chop: Vec<usize>,
     /// (lane, factor)
@@ -103,7 +107,7 @@ impl Plan {
     }
 
     pub fn place_text(&self, song: &Song) -> String {
-        let vocal: Vec<usize> = self.effects.iter().map(|e| e.0).chain(self.sprinkle.iter().copied()).chain(self.chop.iter().copied()).collect();
+        let vocal: Vec<usize> = self.effects.iter().map(|e| e.0).chain(self.sprinkle.iter().copied()).chain(self.chop.iter().chain(&self.scatter).copied()).collect();
         if !vocal.is_empty() {
             let mut v = vocal;
             v.sort_unstable();
@@ -153,7 +157,7 @@ const MOOD: &[&str] = &[
 ];
 
 pub fn plan(text: &str, song: &Song, selected: usize, reach: Reach) -> Result<Plan, String> {
-    let lower = text.to_lowercase().replace("hi-hat", "hat").replace("hi hat", "hat").replace("build-up", "build");
+    let lower = text.to_lowercase().replace("lo-fi", "lofi").replace("lo fi", "lofi").replace("hi-hat", "hat").replace("hi hat", "hat").replace("build-up", "build");
     let words: Vec<&str> =
         lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     if words.is_empty() {
@@ -272,7 +276,25 @@ pub fn plan(text: &str, song: &Song, selected: usize, reach: Reach) -> Result<Pl
         return Err(format!("{} {verb} locked. Unlock to change.", list(&locked)));
     }
 
-    // ---- vocal effects, which need no model either
+    // ---- glitches, which need no model either
+    let glitchy = has(&words, &["glitch", "glitches", "glitchy", "glitched", "glitchier", "glitchcore", "glitchify"]);
+    let mix = has(&words, &["beat", "beats", "everything", "mix", "track", "band"]);
+    let sections_in = |p: &Plan| -> Vec<usize> {
+        (0..song.sections.len())
+            .filter(|i| p.places.iter().any(|(_, x)| match x {
+                Place::Sections(v) => v.contains(i),
+                Place::Shared(k) => song.sections[*i].role == [Role::Verse, Role::Chorus, Role::Bridge][*k],
+            }))
+            .collect()
+    };
+    if glitchy && whole && (mix || !lanes.contains(&true)) {
+        p.glitchify = true;
+        return Ok(p);
+    }
+    if glitchy && mix {
+        p.scatter = sections_in(&p);
+        return Ok(p);
+    }
     if !lanes[1..].contains(&true) {
         let effect = |w: &str| match w {
             "stutter" | "stutters" => Some(Chop::Stutter),
@@ -281,13 +303,15 @@ pub fn plan(text: &str, song: &Song, selected: usize, reach: Reach) -> Result<Pl
             "gate" | "gated" => Some(Chop::Gate),
             "crush" | "crushed" | "bitcrush" => Some(Chop::Crush),
             "tape" => Some(Chop::Tape),
+            "freeze" | "frozen" => Some(Chop::Freeze),
+            "scratch" => Some(Chop::Scratch),
+            "echo" | "echoes" => Some(Chop::Echo),
             _ => None,
         };
         let sections = p.lyric_sections(song);
         let chops = has(&words, &["chop", "chops", "chopped"]);
-        let scatter = has(&words, &["glitch", "glitches", "glitchy", "glitched", "glitchier"]);
         let fx = words.iter().find_map(|w| effect(w));
-        if chops || scatter || fx.is_some() {
+        if chops || glitchy || fx.is_some() {
             if song.locks[0] {
                 return Err("Vocals are locked. Unlock to change.".into());
             }
@@ -295,18 +319,18 @@ pub fn plan(text: &str, song: &Song, selected: usize, reach: Reach) -> Result<Pl
                 if whole {
                     return Err("Say which section to chop, like: chop the bridge.".into());
                 }
-                p.chop = (0..song.sections.len())
-                    .filter(|i| p.places.iter().any(|(_, x)| match x {
-                        Place::Sections(v) => v.contains(i),
-                        Place::Shared(k) => song.sections[*i].role == [Role::Verse, Role::Chorus, Role::Bridge][*k],
-                    }))
-                    .collect();
+                p.chop = sections_in(&p);
                 return Ok(p);
             }
             if sections.is_empty() {
+                if glitchy {
+                    p.scatter = sections_in(&p);
+                    return Ok(p);
+                }
                 return Err("There are no words there for effects.".into());
             }
             let Some(fx) = fx else {
+                p.scatter = sections_in(&p);
                 p.sprinkle = sections;
                 return Ok(p);
             };
@@ -530,6 +554,15 @@ impl Song {
         for i in &plan.sprinkle {
             self.sprinkle(*i, self.seed ^ (self.sections[*i].glitches.len() as u64 + 1) << 8 ^ *i as u64);
         }
+        for i in &plan.scatter {
+            // a different roll each time it's asked for
+            let turn = self.sections[*i].beats.bytes().fold(7u64, |h, b| h.wrapping_mul(131).wrapping_add(b as u64));
+            self.scatter(*i, 0.6, self.seed ^ turn ^ (*i as u64) << 9);
+        }
+        if plan.glitchify {
+            let turn = self.sections.iter().flat_map(|s| s.beats.bytes()).fold(7u64, |h, b| h.wrapping_mul(131).wrapping_add(b as u64));
+            self.glitchify(self.seed ^ turn);
+        }
         for i in &plan.chop {
             self.sections[*i].chopped = true;
             self.sections[*i].chop += 1;
@@ -684,6 +717,16 @@ pub fn describe(before: &Song, after: &Song) -> Option<String> {
         if vocal(&before.sections[i]) != vocal(&after.sections[i]) {
             what.push("vocal effects".into());
         }
+        let glitch = |s: &Section| (s.beats.clone(), s.spare_vocals);
+        if glitch(&before.sections[i]) != glitch(&after.sections[i]) {
+            what.push("glitch track".into());
+        }
+        if before.sections[i].sounds != after.sections[i].sounds {
+            what.push("sound effects".into());
+        }
+        if before.sections[i].length != after.sections[i].length {
+            what.push("length".into());
+        }
         if what.is_empty() {
             continue;
         }
@@ -753,6 +796,8 @@ mod tests {
             ("10 bpm faster", |s| s.bpm == 174),
             ("make the bass acid", |s| s.sounds.bass == "acid"),
             ("gabber drums", |s| s.sounds.drums == "gabber"),
+            ("lo-fi drums", |s| s.sounds.drums == "lofi"),
+            ("use the 909 kit", |s| s.sounds.drums == "909"),
             ("louder drums", |s| s.mix.volume[1] > 1.2),
             ("use the robot voice", |s| s.vocal.voice == "robot"),
         ] {
@@ -799,6 +844,10 @@ mod tests {
         }
         assert!(run("reverse the second verse").sections[3].glitches.iter().all(|g| g.fx == [Chop::Reverse]));
         assert!(!run("glitch the chorus").sections[2].glitches.is_empty());
+        assert!(!run("glitch the beat in the drop").sections[5].beats.is_empty());
+        assert!(run("glitch the beat in the drop").sections[2].beats.is_empty());
+        let all = run("glitch the whole song");
+        assert!(all.sections.iter().all(|s| !s.beats.is_empty()) && !all.sections[2].glitches.is_empty());
         assert!(run("chop the drop").sections[5].chop == 1);
         assert!(plan("reverse the word banana", &demo, 0, Reach::Text).unwrap_err().contains("isn't in"));
         assert!(!go("glitchier drums").fields.is_empty());
