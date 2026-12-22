@@ -42,7 +42,8 @@ work too. If the server has several models, choose one in the same window.
 ## Make a song
 
 1. Say what it's about, pick a genre and a length, press **Write the song**.
-   The music starts as soon as it's written, and the words follow.
+   The model writes the music, then the words, and the song plays once both
+   are done. Press Play sooner to hear the music on its own.
 2. Click a section to jump there and edit it. Type your own lyrics, click the
    grid to change the beat, drag the melody.
 3. **Rewrite these** redoes one section's words. **New words** and **New

@@ -88,6 +88,8 @@ struct App {
 
     job: Option<Job>,
     job_text: String,
+    /// The music of a new song is done and its words are being written.
+    on_words: bool,
     stop: Arc<AtomicBool>,
 
     notice: Option<(String, bool, Instant)>,
@@ -319,6 +321,7 @@ impl App {
             play_when_ready: false,
             job: None,
             job_text: String::new(),
+            on_words: false,
             stop: Arc::default(),
             notice,
             tx,
@@ -371,6 +374,7 @@ impl App {
             return;
         };
         self.job = Some(job);
+        self.on_words = matches!(job, Job::Words | Job::Section(_));
         self.job_text.clear();
         self.stop = Arc::default();
         let (tx, ctx, stop) = (self.tx.clone(), ctx.clone(), self.stop.clone());
@@ -470,7 +474,7 @@ impl App {
                         let path = store::new_path(&song);
                         self.open_song(*song, Some(path), ctx);
                         self.save();
-                        self.play_when_ready = true;
+                        self.on_words = true;
                     } else {
                         // keep whatever was changed here while the model was busy
                         let mut song = *song;
@@ -481,19 +485,35 @@ impl App {
                     }
                 }
                 Msg::Words(all) => {
+                    let edited = self.song != self.settled;
                     for (s, l) in self.song.sections.iter_mut().zip(all) {
                         if s.role.sings() {
                             s.lyrics = l;
                         }
                     }
+                    if self.job == Some(Job::Whole) {
+                        // The song is only finished now, so this is when it plays, from the top.
+                        // If someone is already listening to the music, leave them be.
+                        if edited {
+                            self.undo.push(self.settled.clone());
+                        }
+                        self.settled = self.song.clone();
+                        self.changed = None;
+                        self.save();
+                        self.play_when_ready = !self.player.playing();
+                        self.render_now(ctx);
+                    }
                 }
                 Msg::SectionWords(i, lines) => self.set_lyrics(i, lines),
                 Msg::Finished(r) => {
+                    let half = self.job == Some(Job::Whole) && self.on_words;
                     self.job = None;
                     if let Err(e) = r {
                         if e != llm::STOPPED {
                             self.server = None; // look again, in case it went away
                             self.say(e, true);
+                        } else if half {
+                            self.say("Stopped. The music is ready; press New words for lyrics.", false);
                         }
                     }
                 }
@@ -503,7 +523,8 @@ impl App {
                         Ok(r) => {
                             self.player.load(r.clone());
                             self.render = Some(r);
-                            if std::mem::take(&mut self.play_when_ready) {
+                            if std::mem::take(&mut self.play_when_ready) && !self.player.playing() {
+                                self.player.seek(0.0);
                                 self.player.play(true);
                             }
                         }
@@ -608,12 +629,7 @@ impl App {
         });
         let ctx = ui.ctx().clone();
         if let Some(job) = self.job {
-            let doing = match job {
-                Job::Whole | Job::Music if !self.job_text.contains("\"lines\"") && !self.job_text.contains("verse1") => {
-                    "Writing the music"
-                }
-                _ => "Writing the words",
-            };
+            let doing = if self.on_words { "Writing the words" } else { "Writing the music" };
             ui.horizontal(|ui| {
                 // drawn slowly on purpose: the model needs the processor more than we do
                 let dots = ui.input(|i| (i.time * 2.0) as usize % 4);
@@ -622,7 +638,10 @@ impl App {
                     self.stop.store(true, Ordering::Relaxed);
                 }
             });
-            let shown = preview(&self.job_text, doing.ends_with("words"));
+            if job == Job::Whole && self.on_words {
+                ui.label(RichText::new("It plays when the words are in. Press Play to hear the music now.").small().color(FADED));
+            }
+            let shown = preview(&self.job_text, self.on_words);
             if !shown.is_empty() {
                 ui.label(RichText::new(shown).color(FADED).italics());
             }
