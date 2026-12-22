@@ -1,0 +1,23 @@
+[package]
+name = "llamatunes"
+version = "0.1.0"
+edition = "2021"
+description = "AI music maker: a local llama.cpp model writes the song, Zack sings it"
+license = "MIT"
+
+[dependencies]
+zack = { git = "https://github.com/lostfile1/zack", rev = "bc1722b" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+cpal = "0.16"
+eframe = { version = "0.33", default-features = false, features = ["glow", "x11", "wayland"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# keep `cargo run` usable: the synths are far too slow unoptimised
+[profile.dev]
+opt-level = 2

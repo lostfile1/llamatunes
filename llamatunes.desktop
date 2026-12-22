@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=LlamaTunes
+Comment=A local model writes the song, Zack sings it
+Exec=llamatunes %f
+Icon=llamatunes
+Categories=AudioVideo;Audio;Music;

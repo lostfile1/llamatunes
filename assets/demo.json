@@ -1,0 +1,80 @@
+{
+  "title": "Wool and Wire",
+  "prompt": "a llama plugs itself into the mains and starts a rave",
+  "bpm": 164,
+  "key": "F",
+  "scale": "minor",
+  "sounds": { "drums": "breaks", "bass": "reese", "chords": "supersaw", "lead": "chip", "grit": 5 },
+  "vocal": { "voice": "zack", "delivery": "melodic", "bits": 6, "octave": 0, "harmony": true, "stutter": true },
+  "parts": [
+    {
+      "chords": [1, 1, 6, 7],
+      "kick": "x..x......xx....",
+      "snare": "....x..x.x..x..x",
+      "hat": "x.x.x.x.x.x.x.x.",
+      "bass": "1.....1...1.8...",
+      "lead": "1.3.5...3.1.....",
+      "melody": [1, 1, 3, 3, 4, 3, 1, 0]
+    },
+    {
+      "chords": [6, 7, 1, 3],
+      "kick": "x...x...x...x.x.",
+      "snare": "....x.......x...",
+      "hat": "..x...x...x...x.",
+      "bass": "1.11.111.11.1.8.",
+      "lead": "8.7.5.8.7.5.3.5.",
+      "melody": [5, 5, 8, 7, 5, 5, 4, 3]
+    },
+    {
+      "chords": [4, 6, 1, 5],
+      "kick": "x.........x.....",
+      "snare": "........x.......",
+      "hat": "x...x...x...x...",
+      "bass": "1...............",
+      "lead": "5.....3.....1...",
+      "melody": [3, 3, 4, 5, 4, 3, 2, 1]
+    }
+  ],
+  "sections": [
+    { "role": "intro", "lyrics": [] },
+    {
+      "role": "verse",
+      "lyrics": [
+        "I grew up on a mountain side",
+        "with nothing but the grass and sky",
+        "then someone left a cable there",
+        "I bit it and I learned to fly"
+      ]
+    },
+    {
+      "role": "chorus",
+      "lyrics": [
+        "I am wool and wire",
+        "teeth and electricity",
+        "set the fence on fire",
+        "come and lose control with me"
+      ]
+    },
+    {
+      "role": "verse",
+      "lyrics": [
+        "the shepherd says I'm acting strange",
+        "my eyes are blinking red and green",
+        "he cannot hear the kick drum yet",
+        "he does not speak to a machine"
+      ]
+    },
+    {
+      "role": "chorus",
+      "lyrics": [
+        "I am wool and wire",
+        "teeth and electricity",
+        "set the fence on fire",
+        "come and lose control with me"
+      ]
+    },
+    { "role": "drop", "lyrics": [] },
+    { "role": "outro", "lyrics": [] }
+  ],
+  "seed": 7
+}

@@ -1,0 +1,570 @@
+//! Talking to llama.cpp: finding or starting `llama-server`, and asking the
+//! model for a song. Replies are forced into shape with a JSON schema, which
+//! llama.cpp enforces token by token, so even a small model can't go off
+//! the rails. Any other server with an OpenAI-style API works too.
+
+use crate::song::*;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Where local servers usually listen: llama.cpp, then LM Studio, then Ollama.
+pub const USUAL: [&str; 4] =
+    ["http://127.0.0.1:8080", "http://127.0.0.1:8087", "http://127.0.0.1:1234", "http://127.0.0.1:11434"];
+
+/// The port LlamaTunes uses for a server it starts itself.
+const OWN: &str = "http://127.0.0.1:8087";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Server {
+    pub url: String,
+    pub model: String,
+    /// Everything this server can run. llama.cpp loads the chosen one on demand.
+    pub models: Vec<String>,
+}
+
+impl Server {
+    pub fn short_name(&self) -> String {
+        short(&self.model)
+    }
+}
+
+pub fn short(model: &str) -> String {
+    model.rsplit(['/', '\\']).next().unwrap_or(model).trim_end_matches(".gguf").to_string()
+}
+
+fn base(url: &str) -> String {
+    let u = url.trim().trim_end_matches('/').trim_end_matches("/v1").to_string();
+    if u.contains("://") { u } else { format!("http://{u}") }
+}
+
+fn agent(read: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout_read(Duration::from_secs(read))
+        .build()
+}
+
+fn explain(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, r) => {
+            let body = r.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().or(v["error"].as_str()).map(str::to_string))
+                .unwrap_or(body);
+            format!("The model server answered {code}: {}", msg.chars().take(300).collect::<String>())
+        }
+        ureq::Error::Transport(t) => format!("Lost touch with the model server ({t})"),
+    }
+}
+
+/// Is there a model at this address, and which one?
+pub fn probe(url: &str, favourite: &str) -> Result<Server, String> {
+    let url = base(url);
+    let v: Value = agent(4)
+        .get(&format!("{url}/v1/models"))
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(503, _) => "The model is still loading".to_string(),
+            e => explain(e),
+        })?
+        .into_json()
+        .map_err(|_| format!("{url} is not a model server"))?;
+    // llama-server lists models before it has finished loading them
+    if let Err(ureq::Error::Status(503, _)) = agent(4).get(&format!("{url}/health")).call() {
+        return Err("The model is still loading".into());
+    }
+    let list: Vec<&Value> = v["data"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let models: Vec<String> = list.iter().filter_map(|m| m["id"].as_str()).map(str::to_string).collect();
+    // the one you picked last time, else one that's already loaded, else the first
+    let loaded = list.iter().find(|m| m["status"]["value"] == "loaded").and_then(|m| m["id"].as_str());
+    let model = models
+        .iter()
+        .find(|m| *m == favourite)
+        .cloned()
+        .or(loaded.map(str::to_string))
+        .or(models.first().cloned())
+        .ok_or_else(|| format!("{url} has no model loaded"))?;
+    Ok(Server { url, model, models })
+}
+
+/// Try the given address first, then the usual ones.
+pub fn find(preferred: &str, favourite: &str) -> Option<Server> {
+    if !preferred.trim().is_empty() {
+        if let Ok(s) = probe(preferred, favourite) {
+            return Some(s);
+        }
+    }
+    USUAL.iter().find_map(|u| probe(u, favourite).ok())
+}
+
+// ---------------------------------------------------------------- starting one
+
+/// A llama-server started by this app. It stops when this is dropped.
+pub struct Started {
+    child: Child,
+    log: PathBuf,
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Started {
+    /// `Some(reason)` if it has died.
+    pub fn died(&mut self) -> Option<String> {
+        self.child.try_wait().ok().flatten()?;
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let why = log
+            .lines()
+            .rev()
+            .find(|l| l.to_ascii_lowercase().contains("error") || l.contains("failed"))
+            .or(log.lines().last())
+            .unwrap_or("it gave no reason");
+        Some(format!("llama-server stopped: {}", why.trim().chars().take(240).collect::<String>()))
+    }
+}
+
+/// Start llama-server on a model file. It listens on this computer only.
+pub fn start(program: &str, model: &Path, log: PathBuf) -> Result<(Started, String), String> {
+    // the classic program first, then the newer all-in-one `llama`
+    let given = program.trim();
+    let tries: Vec<(&str, &[&str])> =
+        if given.is_empty() { vec![("llama-server", &[]), ("llama", &["serve"])] } else { vec![(given, &[])] };
+    let mut child = Err("Couldn't find llama-server".to_string());
+    for (program, first) in tries {
+        let out = std::fs::File::create(&log).map_err(|e| format!("Can't write {}: {e}", log.display()))?;
+        let err = out.try_clone().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(program);
+        cmd.args(first).arg("-m").arg(model);
+        cmd.args(["--host", "127.0.0.1", "--port", "8087", "-c", "8192", "-np", "1", "--jinja"]);
+        match cmd.stdin(Stdio::null()).stdout(out).stderr(err).spawn() {
+            Ok(c) => {
+                child = Ok(c);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                child = Err(format!(
+                    "Couldn't find {program}. Install llama.cpp, or give the full path to llama-server."
+                ))
+            }
+            Err(e) => return Err(format!("Couldn't start {program}: {e}")),
+        }
+    }
+    let child = child?;
+    Ok((Started { child, log }, OWN.to_string()))
+}
+
+/// Look for model files in the places they usually end up.
+pub fn models(home: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries.flatten().take(2000) {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if p.is_dir() {
+                if depth > 0 {
+                    walk(&p, depth - 1, out);
+                }
+            } else if name.ends_with(".gguf")
+                && !name.contains("mmproj")
+                && !name.contains("vocab")
+                // a split model is opened by its first piece
+                && (!name.contains("-of-") || name.contains("00001-of-"))
+            {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (dir, depth) in [
+        ("models", 3),
+        ("Models", 3),
+        ("llama.cpp/models", 2),
+        ("Downloads", 1),
+        (".cache/llama.cpp", 2),
+        ("Library/Caches/llama.cpp", 2),
+        ("AppData/Local/llama.cpp", 2),
+        (".cache/huggingface/hub", 4),
+        (".lmstudio/models", 3),
+        (".cache/lm-studio/models", 3),
+        (".local/share/llamatunes/models", 1),
+    ] {
+        walk(&home.join(dir), depth, &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+// ---------------------------------------------------------------- asking
+
+pub struct Ask<'a> {
+    pub server: &'a Server,
+    pub stop: &'a AtomicBool,
+    /// Called with everything written so far.
+    pub progress: &'a mut dyn FnMut(&str),
+}
+
+pub const STOPPED: &str = "Stopped";
+
+/// Drop thinking and code fences, and keep the outermost object. If the reply
+/// was cut short, close whatever is still open.
+fn extract(text: &str) -> Option<Value> {
+    let text = text.rsplit("</think>").next()?;
+    let s = &text[text.find('{')?..];
+    if let Some(end) = s.rfind('}') {
+        if let Ok(v) = serde_json::from_str(&s[..=end]) {
+            return Some(v);
+        }
+    }
+    let mut stack = Vec::new();
+    let (mut quoted, mut escaped) = (false, false);
+    for c in s.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '{' if !quoted => stack.push('}'),
+            '[' if !quoted => stack.push(']'),
+            '}' | ']' if !quoted => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    let mut fixed = s.to_string();
+    if quoted {
+        fixed.push('"');
+    }
+    fixed = fixed.trim_end().trim_end_matches(',').to_string();
+    fixed.extend(stack.iter().rev());
+    serde_json::from_str(&fixed).ok()
+}
+
+fn chat(ask: &mut Ask, system: &str, user: &str, schema: &Value, temperature: f32, seed: u64) -> Result<Value, String> {
+    let url = format!("{}/v1/chat/completions", ask.server.url);
+    // The full schema first; servers that don't know it get plain JSON mode, then nothing.
+    let formats = [
+        json!({"type": "json_schema", "json_schema": {"name": "song", "strict": true, "schema": schema}}),
+        json!({"type": "json_object"}),
+        Value::Null,
+    ];
+    let mut last = String::new();
+    for format in formats {
+        let mut body = json!({
+            "model": ask.server.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": temperature,
+            "top_p": 0.95,
+            "max_tokens": 2400,
+            "seed": seed % 1_000_000_007,
+            "stream": true,
+            // thinking models would spend minutes on this first
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        if format.is_null() {
+            body["messages"][1]["content"] =
+                json!(format!("{user}\n\nReply with one JSON object only, matching this JSON schema:\n{schema}"));
+        } else {
+            body["response_format"] = format;
+        }
+        let reply = match agent(300).post(&url).send_json(body) {
+            Ok(r) => r,
+            Err(e @ ureq::Error::Status(400 | 422 | 500 | 501, _)) => {
+                last = explain(e);
+                continue;
+            }
+            Err(e) => return Err(explain(e)),
+        };
+        let mut text = String::new();
+        for line in BufReader::new(reply.into_reader()).lines() {
+            if ask.stop.load(Ordering::Relaxed) {
+                return Err(STOPPED.into());
+            }
+            let line = line.map_err(|e| format!("Lost touch with the model server ({e})"))?;
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(data.trim()) else { continue };
+            if let Some(m) = v["error"]["message"].as_str() {
+                return Err(format!("The model server reported: {m}"));
+            }
+            if let Some(t) = v["choices"][0]["delta"]["content"].as_str() {
+                text.push_str(t);
+                (ask.progress)(&text);
+            }
+        }
+        match extract(&text) {
+            Some(v) => return Ok(v),
+            None => last = "The model's reply wasn't usable. Try again, or try a different model.".into(),
+        }
+    }
+    Err(last)
+}
+
+// ---------------------------------------------------------------- the band
+
+const BAND: &str = "You are a producer who writes catchy, energetic electronic songs. You fill in a form that a \
+synthesizer plays. The singer is a crunchy 1980s robot voice.
+
+How the form works:
+- Patterns are 16 characters, one bar of sixteenth notes. In drum patterns x is a hit and . is silence.
+- Bass digits are scale degrees counted from the chord root: 1 root, 3 third, 5 fifth, 8 octave. . is silence.
+- Lead digits are scale degrees of the key, 1 to 9. A good lead is a short hook with gaps in it.
+- Chords are four scale degrees, one per bar, such as [1,6,3,7] or [6,7,1,5] or [1,4,6,5].
+- Melody is 8 scale degrees that the singer follows across one line. Move mostly in small steps, with one leap. \
+The chorus melody sits higher than the verse melody.
+- grit is distortion, from 0 clean to 10 destroyed.
+
+Genre guide:
+- breakcore, digital hardcore: 160-185 bpm, breaks or gabber drums, reese bass, chip or scream lead, grit 6-9, \
+kick x..x......xx...., snare ....x..x.x..x..x
+- house, techno: 120-135 bpm, punchy drums, kick x...x...x...x..., hat ..x...x...x...x.
+- drum and bass: 170-176 bpm, breaks drums, reese or sub bass, kick x.........x....., snare ....x.......x...
+- synthwave: 90-115 bpm, punchy drums, saw bass, supersaw or pad chords, bass 1.1.1.1.1.1.1.1.
+- trap, hip hop: 130-150 bpm, 808 drums, sub bass, chant delivery, snare ........x......., bell lead
+- chiptune: 140-170 bpm, chip drums, square bass, arp chords, chip lead
+- slow and sad: 70-95 bpm, pad chords, bell lead, sub bass, grit 0-2
+
+Fit every choice to the request. Make the verse, chorus and bridge clearly different from each other.";
+
+fn band_schema(length: usize) -> Value {
+    let drum = json!({"type": "string", "pattern": "^[x.]{16}$"});
+    let tune = json!({"type": "string", "pattern": "^[1-9.]{16}$"});
+    let degrees = |n: usize, max: i32| {
+        json!({"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": max}, "minItems": n, "maxItems": n})
+    };
+    let part = json!({
+        "type": "object",
+        "properties": {
+            "chords": degrees(4, 7),
+            "melody": degrees(8, 9),
+            "kick": drum, "snare": drum, "hat": drum, "bass": tune, "lead": tune,
+        },
+        "required": ["chords", "melody", "kick", "snare", "hat", "bass", "lead"],
+        "additionalProperties": false,
+    });
+    let one_of = |v: Vec<&str>| json!({"type": "string", "enum": v});
+    json!({
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "pattern": "^[A-Za-z][A-Za-z' ]{2,30}$"},
+            "form": one_of(FORMS[length].1.to_vec()),
+            "bpm": {"type": "integer", "minimum": 70, "maximum": 190},
+            "key": one_of(KEYS.to_vec()),
+            "scale": one_of(SCALES.iter().map(|s| s.0).collect()),
+            "drums": one_of(KITS.to_vec()),
+            "bass": one_of(BASSES.to_vec()),
+            "chords": one_of(CHORDS.to_vec()),
+            "lead": one_of(LEADS.to_vec()),
+            "grit": {"type": "integer", "minimum": 0, "maximum": 10},
+            "voice": one_of(VOICES.to_vec()),
+            "delivery": one_of(DELIVERIES.to_vec()),
+            "verse": part, "chorus": part, "bridge": part,
+        },
+        "required": ["title", "form", "bpm", "key", "scale", "drums", "bass", "chords", "lead", "grit", "voice",
+                     "delivery", "verse", "chorus", "bridge"],
+        "additionalProperties": false,
+    })
+}
+
+/// Read a model's form into a song, keeping `old` for anything missing.
+fn read_band(v: &Value, old: &Song) -> Song {
+    let mut s = old.clone();
+    let text = |k: &str, into: &mut String| {
+        if let Some(t) = v[k].as_str() {
+            *into = t.to_string();
+        }
+    };
+    text("title", &mut s.title);
+    text("key", &mut s.key);
+    text("scale", &mut s.scale);
+    text("drums", &mut s.sounds.drums);
+    text("bass", &mut s.sounds.bass);
+    text("chords", &mut s.sounds.chords);
+    text("lead", &mut s.sounds.lead);
+    text("voice", &mut s.vocal.voice);
+    text("delivery", &mut s.vocal.delivery);
+    if let Some(n) = v["bpm"].as_f64() {
+        s.bpm = n as i32;
+    }
+    if let Some(n) = v["grit"].as_f64() {
+        s.sounds.grit = n as i32;
+        // dirtier songs get a crunchier Zack
+        s.vocal.bits = [8, 7, 6, 6, 6, 5, 5, 5, 4, 4, 4][(n as i32).clamp(0, 10) as usize];
+    }
+    s.parts = PART_NAMES
+        .iter()
+        .map(|name| serde_json::from_value(v[*name].clone()).unwrap_or_default())
+        .collect();
+    if let Some(form) = v["form"].as_str() {
+        s.sections =
+            form.split_whitespace().filter_map(Role::parse).map(|role| Section { role, lyrics: Vec::new() }).collect();
+    }
+    if !s.sections.iter().any(|x| x.role == Role::Chorus) {
+        s.sections = FORMS[1].1[0]
+            .split_whitespace()
+            .filter_map(Role::parse)
+            .map(|role| Section { role, lyrics: Vec::new() })
+            .collect();
+    }
+    s.sanitize();
+    s.fill_gaps();
+    s
+}
+
+fn request(prompt: &str, style: &str) -> String {
+    let what = if prompt.trim().is_empty() { "surprise me" } else { prompt.trim() };
+    if style.is_empty() { format!("Song request: {what}") } else { format!("Song request: {what}\nGenre: {style}") }
+}
+
+/// Write everything but the words.
+pub fn write_band(ask: &mut Ask, prompt: &str, style: &str, length: usize, seed: u64) -> Result<Song, String> {
+    let user = format!("{}\n\nFill in the form for this song.", request(prompt, style));
+    let v = chat(ask, BAND, &user, &band_schema(length.min(2)), 0.8, seed)?;
+    let blank = Song { prompt: prompt.trim().to_string(), seed, ..Song::default() };
+    Ok(read_band(&v, &blank))
+}
+
+// ---------------------------------------------------------------- the words
+
+const WORDS: &str = "You write lyrics for loud, strange, catchy electronic songs sung by a robot voice. Rules:
+- Write original words. Never quote an existing song.
+- Every line is short: 5 to 9 syllables. Every line is a different line.
+- Rhyme line 2 with line 4.
+- Use plain, common English words with concrete pictures in them: things, places, bodies, machines, weather.
+- The chorus is the hook. It says the song title.
+- Verse two moves the story on. It does not repeat verse one.
+- No numbers, no symbols, no stage directions, no section names.";
+
+fn line_schema(lines: usize) -> Value {
+    json!({
+        "type": "array",
+        "items": {"type": "string", "pattern": "^[A-Za-z][A-Za-z', ]{7,51}$"},
+        "minItems": lines, "maxItems": lines,
+    })
+}
+
+fn read_lines(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(|l| {
+                    let l = l.trim().trim_end_matches(',');
+                    // a line that hit the length limit probably ends mid-word
+                    match l.rsplit_once(' ') {
+                        Some((head, _)) if l.len() >= 52 => head.to_string(),
+                        _ => l.to_string(),
+                    }
+                })
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Write words for every section that sings. Choruses share theirs.
+pub fn write_words(ask: &mut Ask, song: &mut Song, style: &str, seed: u64) -> Result<(), String> {
+    let mut props = serde_json::Map::new();
+    let mut keys: Vec<Option<String>> = Vec::new();
+    let mut verses = 0;
+    for s in &song.sections {
+        let key = match s.role {
+            Role::Verse => {
+                verses += 1;
+                Some(format!("verse{verses}"))
+            }
+            Role::Chorus => Some("chorus".to_string()),
+            Role::Bridge => Some("bridge".to_string()),
+            _ => None,
+        };
+        if let Some(k) = &key {
+            props.entry(k.clone()).or_insert_with(|| line_schema(4));
+        }
+        keys.push(key);
+    }
+    if props.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = props.keys().cloned().collect();
+    let schema = json!({"type": "object", "properties": props, "required": names, "additionalProperties": false});
+    let user = format!(
+        "{}\nTitle: {}\nThe music is {} bpm, in {} {}.\n\nWrite the lyrics: {}. Four lines each.",
+        request(&song.prompt, style),
+        song.title,
+        song.bpm,
+        song.key,
+        song.scale,
+        names.join(", ")
+    );
+    let v = chat(ask, WORDS, &user, &schema, 0.9, seed)?;
+    for (s, key) in song.sections.iter_mut().zip(keys) {
+        if let Some(k) = key {
+            s.lyrics = read_lines(&v[k.as_str()]);
+        }
+    }
+    song.sanitize();
+    Ok(())
+}
+
+/// Rewrite the words of one section, with the rest of the song as context.
+pub fn rewrite_section(ask: &mut Ask, song: &Song, index: usize, seed: u64) -> Result<Vec<String>, String> {
+    let sheet: String = song
+        .sections
+        .iter()
+        .filter(|s| !s.lyrics.is_empty())
+        .map(|s| format!("[{}]\n{}\n\n", s.role.name(), s.lyrics.join("\n")))
+        .collect();
+    let role = song.sections[index].role;
+    let count = song.sections[index].lyrics.len().clamp(2, 8);
+    let schema = json!({"type": "object", "properties": {"lines": line_schema(count)}, "required": ["lines"],
+                        "additionalProperties": false});
+    let user = format!(
+        "{}\nTitle: {}\n\nThe lyrics so far:\n{sheet}Write {count} new lines to replace this {}:\n{}\n\nMake them \
+         better and clearly different.",
+        request(&song.prompt, ""),
+        song.title,
+        role.name(),
+        song.sections[index].lyrics.join("\n")
+    );
+    let v = chat(ask, WORDS, &user, &schema, 1.0, seed)?;
+    let lines = read_lines(&v["lines"]);
+    if lines.is_empty() { Err("The model didn't write any lines. Try again.".into()) } else { Ok(lines) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_json_from_messy_replies() {
+        assert_eq!(extract("<think>{no}</think> ```json\n{\"a\": 1}\n```").unwrap()["a"], 1);
+        assert_eq!(extract("{\"a\": [\"one\", \"tw").unwrap()["a"][1], "tw");
+        assert_eq!(extract("{\"a\": [1, 2, ").unwrap()["a"][1], 2);
+        assert!(extract("sorry, no").is_none());
+    }
+
+    #[test]
+    fn bad_band_becomes_playable() {
+        let v = json!({"title": "  ", "bpm": 9000, "key": "H", "verse": {"kick": "", "chords": [99], "melody": []}});
+        let s = read_band(&v, &Song::default());
+        assert_eq!((s.bpm, s.key.as_str(), s.title.as_str()), (220, "A", "Untitled"));
+        assert_eq!(s.parts[0].chords, vec![7, 7, 7, 7]);
+        assert!(s.parts[0].kick.contains('x') && s.sections.iter().any(|x| x.role == Role::Chorus));
+    }
+
+    #[test]
+    fn addresses_are_forgiving() {
+        assert_eq!(base("localhost:8080/v1/"), "http://localhost:8080");
+    }
+}
