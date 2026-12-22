@@ -101,8 +101,8 @@ struct App {
     undo: Vec<Song>,
     /// What Undo took back.
     forward: Vec<Song>,
-    /// The value being painted while the mouse is down.
-    /// With it, the last cell painted, so quick strokes leave no holes.
+    /// While the mouse is down: what is being painted, and the last cell it
+    /// touched, so quick strokes leave no holes.
     brush: Option<(char, usize)>,
     /// Chosen effect and sound for the two beat tracks.
     pens: [char; 2],
@@ -121,6 +121,14 @@ struct App {
     /// The music of a new song is done and its words are being written.
     on_words: bool,
     stop: Arc<AtomicBool>,
+    /// Each job reports on its own line, so a stopped one can simply be hung up on.
+    job_rx: Option<Receiver<Msg>>,
+    /// Start the model once we know no server is running.
+    autostart: bool,
+    /// The section last scrolled to during playback.
+    followed: Option<usize>,
+    /// Just opened, so show it from the top.
+    fresh: bool,
 
     request: String,
     reach: Reach,
@@ -138,7 +146,7 @@ pub fn run(open: Option<PathBuf>) -> Result<(), String> {
             .with_title("LlamaTunes")
             .with_app_id("llamatunes")
             .with_inner_size([1240.0, 820.0])
-            .with_min_inner_size([960.0, 620.0])
+            .with_min_inner_size([1000.0, 640.0])
             .with_icon(icon),
         ..Default::default()
     };
@@ -180,7 +188,7 @@ fn dress(ctx: &egui::Context) {
         ]
         .into();
         s.spacing.item_spacing = Vec2::new(8.0, 7.0);
-        s.spacing.button_padding = Vec2::new(10.0, 5.0);
+        s.spacing.button_padding = Vec2::new(10.0, 3.0);
         s.spacing.interact_size.y = 26.0;
         let v = &mut s.visuals;
         v.panel_fill = GROUND;
@@ -208,6 +216,7 @@ fn dress(ctx: &egui::Context) {
             w.expansion = 0.0;
         }
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, WOOL);
+        v.widgets.inactive.fg_stroke = Stroke::new(2.0_f32, WOOL);
     });
 }
 
@@ -328,7 +337,7 @@ fn row_tools(ui: &mut egui::Ui, pattern: &mut String, tuned: bool) {
 }
 
 fn choice(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[&str], width: f32) {
-    egui::ComboBox::from_id_salt(id).selected_text(capital(value)).width(width).height(500.0).show_ui(ui, |ui| {
+    egui::ComboBox::from_id_salt(id).selected_text(capital(value)).width(width).truncate().height(500.0).show_ui(ui, |ui| {
         for o in options {
             ui.selectable_value(value, o.to_string(), capital(o));
         }
@@ -342,7 +351,8 @@ impl App {
         let mut song = Song::demo();
         let mut path = None;
         let mut notice = None;
-        let latest = open.clone().or_else(|| store::songs().into_iter().next().map(|s| s.0));
+        let last = Some(PathBuf::from(&settings.last)).filter(|p| p.is_file());
+        let latest = open.clone().or(last).or_else(|| store::songs().into_iter().next().map(|s| s.0));
         if let Some(p) = latest {
             match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| Song::load(&t)) {
                 Ok(s) => {
@@ -387,6 +397,10 @@ impl App {
             job_text: String::new(),
             on_words: false,
             stop: Arc::default(),
+            job_rx: None,
+            autostart: false,
+            followed: None,
+            fresh: false,
             request: String::new(),
             reach: Reach::Text,
             review: None,
@@ -469,7 +483,9 @@ impl App {
         self.job_text.clear();
         self.review = None;
         self.stop = Arc::default();
-        let (tx, ctx, stop) = (self.tx.clone(), ctx.clone(), self.stop.clone());
+        let (tx, rx) = channel();
+        self.job_rx = Some(rx);
+        let (ctx, stop) = (ctx.clone(), self.stop.clone());
         let old = self.song.clone();
         let prompt = if job == Job::Whole { self.prompt.clone() } else { old.prompt.clone() };
         let (style, length, seed) = (self.style.clone(), self.settings.length, fresh_seed());
@@ -542,6 +558,8 @@ impl App {
         self.settled = song.clone();
         self.song = song;
         self.path = path;
+        self.followed = None;
+        self.fresh = true;
         self.review = None;
         self.undo.clear();
         self.forward.clear();
@@ -559,7 +577,11 @@ impl App {
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
-        while let Ok(m) = self.rx.try_recv() {
+        let mut inbox: Vec<Msg> = self.rx.try_iter().collect();
+        if let Some(rx) = &self.job_rx {
+            inbox.extend(rx.try_iter());
+        }
+        for m in inbox {
             match m {
                 Msg::Found(s) => {
                     self.looking = false;
@@ -569,6 +591,9 @@ impl App {
                         }
                     }
                     self.server = s;
+                    if std::mem::take(&mut self.autostart) && self.server.is_none() {
+                        self.start_server();
+                    }
                 }
                 Msg::Progress(t) => self.job_text = t,
                 Msg::Music(new, keep) => {
@@ -623,15 +648,11 @@ impl App {
                     self.review_from(before);
                 }
                 Msg::Finished(r) => {
-                    let half = self.job == Some(Job::Whole) && self.on_words;
                     self.job = None;
+                    self.job_rx = None;
                     if let Err(e) = r {
-                        if e != llm::STOPPED {
-                            self.server = None; // look again, in case it went away
-                            self.say(e, true);
-                        } else if half {
-                            self.say("Stopped. The music is ready; press New words for lyrics.", false);
-                        }
+                        self.server = None; // look again, in case it went away
+                        self.say(e, true);
                     }
                 }
                 Msg::Rendered(v, r) if v == self.version => {
@@ -747,7 +768,13 @@ impl App {
                 let dots = ui.input(|i| (i.time * 2.0) as usize % 4);
                 ui.add_sized([150.0, 26.0], egui::Label::new(format!("{doing}{}", ".".repeat(dots))).halign(egui::Align::LEFT));
                 if ui.button("Stop").clicked() {
+                    // the server may be busy for a while yet, but nobody has to wait for it
                     self.stop.store(true, Ordering::Relaxed);
+                    self.job_rx = None;
+                    self.job = None;
+                    if job == Job::Whole && self.on_words {
+                        self.say("Stopped. The music is ready; press New words for lyrics.", false);
+                    }
                 }
             });
             if job == Job::Whole && self.on_words {
@@ -915,7 +942,7 @@ impl App {
                     _ => &mut s.lead,
                 };
                 let was = value.clone();
-                choice(ui, LANES[lane], value, labels[lane].unwrap_or(VOICES), 86.0);
+                choice(ui, LANES[lane], value, labels[lane].unwrap_or(VOICES), 102.0);
                 if *value != was {
                     // hear what you picked
                     let bass = root_above(&self.song, 40);
@@ -979,30 +1006,35 @@ impl App {
     fn cloth(&mut self, ui: &mut egui::Ui) {
         const GAP: f32 = 10.0;
         const HEAD: f32 = 20.0;
-        const VOX: f32 = 28.0;
-        const ROWS: [f32; 5] = [VOX, 18.0, 11.0, 11.0, 14.0];
+        const VOX: f32 = 24.0;
+        const ROWS: [f32; 5] = [VOX, 18.0, 9.0, 11.0, 12.0];
         let height = HEAD + ROWS.iter().sum::<f32>() + 4.0 * 2.0 + 6.0;
         let avail = ui.available_width();
-        let per_row = (avail / 200.0).floor().clamp(2.0, 6.0);
-        let full = (avail - GAP * (per_row - 1.0)) / per_row;
-        let half = (full - GAP) / 2.0;
         let now = self.step_now();
         let render = self.render.clone();
         let starts = self.song.starts();
 
         // lay the panels out, wrapping like text
-        let (mut x, mut y) = (0.0f32, 0.0f32);
-        let mut rects = Vec::new();
-        for s in &self.song.sections {
-            let w = if s.bars() <= 4 { half } else { full };
-            if x + w > avail + 1.0 {
-                x = 0.0;
-                y += height + GAP;
+        let lay = |per_row: f32| {
+            let full = (avail - GAP * (per_row - 1.0)) / per_row;
+            let (mut x, mut y) = (0.0f32, 0.0f32);
+            let mut rects = Vec::new();
+            for s in &self.song.sections {
+                let w = if s.bars() <= 4 { (full - GAP) / 2.0 } else { full };
+                if x + w > avail + 1.0 {
+                    x = 0.0;
+                    y += height + GAP;
+                }
+                rects.push(Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, height)));
+                x += w + GAP;
             }
-            rects.push(Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, height)));
-            x += w + GAP;
-        }
-        let (area, _) = ui.allocate_exact_size(Vec2::new(avail, y + height), Sense::hover());
+            (rects, y + height)
+        };
+        // longer songs get narrower panels, to stay within two rows if they can
+        let (wide, narrow) = ((avail / 205.0).floor().max(2.0) as usize, (avail / 140.0).floor().max(2.0) as usize);
+        let two = 2.0 * height + GAP + 1.0;
+        let (rects, tall) = (wide..=narrow.max(wide)).map(|n| lay(n as f32)).find(|l| l.1 <= two).unwrap_or_else(|| lay(narrow as f32));
+        let (area, _) = ui.allocate_exact_size(Vec2::new(avail, tall), Sense::hover());
         for (i, r) in rects.into_iter().enumerate() {
             let r = r.translate(area.min.to_vec2());
             let resp = ui.interact(r, ui.id().with(("panel", i)), Sense::click());
@@ -1093,7 +1125,12 @@ impl App {
             }
             if now >= from as f64 && now < (from + steps) as f64 {
                 let x = cloth.left() + (now - from as f64) as f32 * cell;
-                p.vline(x, r.y_range(), Stroke::new(2.0_f32, WOOL));
+                p.vline(x, cloth.y_range(), Stroke::new(2.0_f32, WOOL));
+                // keep the part that's playing in view
+                if self.player.playing() && self.followed != Some(i) {
+                    self.followed = Some(i);
+                    ui.scroll_to_rect(r, None);
+                }
             }
         }
     }
@@ -1140,7 +1177,7 @@ impl App {
         });
         // This strip is always the same height, so nothing below it moves
         // under the mouse when a message comes or goes.
-        let (strip, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        let (strip, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::hover());
         let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(strip));
         let mut answer = None;
         if let Some(r) = &self.review {
@@ -1167,6 +1204,10 @@ impl App {
                 let locks = self.song.locks;
                 self.song = Song { title, locks, ..r.before };
             }
+        }
+        if !showing && self.job.is_none() && self.request.trim().is_empty() {
+            let tips = "You can also type: 120 bpm, acid bass, louder drums, glitch the drop, new words about rain in verse 2";
+            ui.add(egui::Label::new(RichText::new(tips).small().color(Color32::from_rgb(0x84, 0x74, 0x88))).truncate());
         }
         match &plan {
             _ if showing || self.job.is_some() || self.request.trim().is_empty() => {}
@@ -1220,6 +1261,7 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.label(RichText::new(capital(role.name())).heading());
+            let tight = ui.available_width() < 440.0;
             let mut bars = self.song.sections[i].bars();
             egui::ComboBox::from_id_salt("bars").selected_text(format!("{bars} bars")).width(76.0).show_ui(ui, |ui| {
                 for n in LENGTHS {
@@ -1243,11 +1285,11 @@ impl App {
                     self.song.sections.insert(i + 1, s);
                     self.selected = i + 1;
                 }
-                if ui.add_enabled(i + 1 < self.song.sections.len(), egui::Button::new("Later")).clicked() {
+                if ui.add_enabled(i + 1 < self.song.sections.len(), egui::Button::new(if tight { ">" } else { "Later" })).on_hover_text("Move it later in the song").clicked() {
                     self.song.sections.swap(i, i + 1);
                     self.selected = i + 1;
                 }
-                if ui.add_enabled(i > 0, egui::Button::new("Earlier")).clicked() {
+                if ui.add_enabled(i > 0, egui::Button::new(if tight { "<" } else { "Earlier" })).on_hover_text("Move it earlier in the song").clicked() {
                     self.song.sections.swap(i, i - 1);
                     self.selected = i - 1;
                 }
@@ -1401,7 +1443,7 @@ impl App {
     fn pattern(&mut self, ui: &mut egui::Ui, index: usize) {
         let which = self.song.sections[index].role.part();
         let own = self.song.sections[index].own.is_some();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             let shared = edit::place_label(&self.song, &edit::Place::Shared(which));
             if toggle(ui, !own, RichText::new("Shared").small())
@@ -1436,7 +1478,9 @@ impl App {
         });
         if !own {
             let shared = edit::place_label(&self.song, &edit::Place::Shared(which));
-            ui.label(RichText::new(format!("Edits change {shared}.")).small().color(FADED));
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.label(RichText::new(format!("Edits change {shared}.")).small().color(FADED));
+            });
         }
         let own = self.song.sections[index].own.is_some();
         let names: Vec<String> = (1..=7).map(|d| chord_name(&self.song, d)).collect();
@@ -1457,7 +1501,8 @@ impl App {
         let part = sections[index].own.as_mut().unwrap_or(&mut parts[which]);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
-            ui.label(RichText::new("Chords").color(THREAD[3]));
+            let (tag, _) = ui.allocate_exact_size(Vec2::new(43.0, 24.0), Sense::hover());
+            ui.painter().text(tag.left_center(), Align2::LEFT_CENTER, "Chords", FontId::proportional(13.0), THREAD[3]);
             for (n, c) in part.chords.iter_mut().enumerate() {
                 egui::ComboBox::from_id_salt(("chord", n))
                     .selected_text(&names[(*c - 1).clamp(0, 6) as usize])
@@ -1472,7 +1517,7 @@ impl App {
             }
         });
         const LABEL: f32 = 48.0;
-        let cell = ((ui.available_width() - LABEL) / 16.0).clamp(12.0, 26.0);
+        let cell = ((ui.available_width() - LABEL) / 16.0).clamp(12.0, 44.0);
         let rows: [(&str, usize, &mut String); 5] = [
             ("Hat", 1, &mut part.hat),
             ("Snare", 1, &mut part.snare),
@@ -1567,9 +1612,9 @@ impl App {
             }
             // the name is a menu of things to do to the whole row
             let label = Rect::from_min_size(r.min, Vec2::new(LABEL - 4.0, r.height()));
-            ui.spacing_mut().interact_size.y = 18.0;
-            ui.spacing_mut().button_padding = Vec2::ZERO;
-            let tag = ui.put(label, egui::Button::new(RichText::new(name).size(13.0).color(THREAD[lane])).frame(false)).on_hover_text("Click for row tools");
+            let tag = ui.interact(label, ui.id().with(("row", name)), Sense::click()).on_hover_text("Click for row tools");
+            let ink = if tag.hovered() { WOOL } else { THREAD[lane] };
+            ui.painter().text(label.left_center(), Align2::LEFT_CENTER, name, FontId::proportional(13.0), ink);
             egui::Popup::menu(&tag).show(|ui| row_tools(ui, pattern, tuned));
             resp.on_hover_text(if tuned {
                 "Click to go up a note, Shift-click to go down. Right-click clears."
@@ -1622,7 +1667,8 @@ impl App {
             let colour = THREAD[if row == 0 { 0 } else { 1 }];
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.add_sized([44.0, 22.0], egui::Label::new(RichText::new(["Glitch", "Sounds"][row]).size(13.0).color(colour)));
+                let (tag, _) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), Sense::hover());
+                ui.painter().text(tag.left_center(), Align2::LEFT_CENTER, ["Glitch", "Sounds"][row], FontId::proportional(13.0), colour);
                 let pen = self.pens[row];
                 let name = all.iter().find(|a| a.0 == pen).map_or("", |a| a.1);
                 egui::ComboBox::from_id_salt(("pen", row)).selected_text(name).width(108.0).height(380.0).show_ui(ui, |ui| {
@@ -1707,7 +1753,7 @@ impl App {
                 s.spare_vocals = !s.spare_vocals;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let b = egui::Button::new(RichText::new("Glitchify the whole song").small()).fill(Color32::from_rgb(0xc2, 0x25, 0x59));
+                let b = egui::Button::new(RichText::new(if ui.available_width() < 170.0 { "Glitchify it all" } else { "Glitchify the whole song" }).small()).fill(Color32::from_rgb(0xc2, 0x25, 0x59));
                 if ui
                     .add_enabled(self.job.is_none(), b)
                     .on_hover_text("Glitches, sound effects, drum rolls and vocal effects everywhere.\nClick again for a different roll. Locked lanes keep their notes and words.")
@@ -1715,7 +1761,7 @@ impl App {
                 {
                     // rolling again starts from the song as it was, not on top of the last roll
                     let before = match self.review.take() {
-                        Some(r) if r.after == self.song && r.dice => r.before,
+                        Some(r) if r.dice => r.before, // it's only still here if nothing else changed
                         _ => self.song.clone(),
                     };
                     self.song = Song { mix: self.song.mix.clone(), locks: self.song.locks, ..before.clone() };
@@ -1736,35 +1782,48 @@ impl App {
         }
     }
 
+    fn song_controls(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let free = self.job.is_none();
+        if ui.add_enabled(!self.forward.is_empty() && free, egui::Button::new("Redo")).on_hover_text("Ctrl+Shift+Z").clicked() {
+            self.travel(false, &ctx);
+        }
+        if ui.add_enabled(!self.undo.is_empty() && free, egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
+            self.travel(true, &ctx);
+        }
+        let scales: Vec<&str> = SCALES.iter().map(|s| s.0).collect();
+        choice(ui, "scale", &mut self.song.scale, &scales, 112.0);
+        egui::ComboBox::from_id_salt("key").selected_text(&self.song.key).width(48.0).show_ui(ui, |ui| {
+            for k in KEYS {
+                ui.selectable_value(&mut self.song.key, k.to_string(), k);
+            }
+        });
+        ui.add(egui::DragValue::new(&mut self.song.bpm).range(60..=220).suffix(" bpm").speed(0.5));
+    }
+
     fn song_details(&mut self, ui: &mut egui::Ui) {
+        // in a narrow window the title gets a line to itself
+        let narrow = ui.available_width() < 600.0;
         ui.horizontal(|ui| {
+            let room = ui.available_width() - if narrow { 0.0 } else { 390.0 };
             ui.add(
                 egui::TextEdit::singleline(&mut self.song.title)
                     .font(title_font(32.0))
                     .frame(false)
+                    .margin(egui::Margin::symmetric(0, 2))
                     .char_limit(60)
-                    .desired_width((ui.available_width() - 445.0).max(140.0)),
+                    .desired_width(room),
             )
             .on_hover_text("Click to rename");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ctx = ui.ctx().clone();
-                let free = self.job.is_none();
-                if ui.add_enabled(!self.forward.is_empty() && free, egui::Button::new("Redo")).on_hover_text("Ctrl+Shift+Z").clicked() {
-                    self.travel(false, &ctx);
-                }
-                if ui.add_enabled(!self.undo.is_empty() && free, egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
-                    self.travel(true, &ctx);
-                }
-                let scales: Vec<&str> = SCALES.iter().map(|s| s.0).collect();
-                choice(ui, "scale", &mut self.song.scale, &scales, 112.0);
-                egui::ComboBox::from_id_salt("key").selected_text(&self.song.key).width(48.0).show_ui(ui, |ui| {
-                    for k in KEYS {
-                        ui.selectable_value(&mut self.song.key, k.to_string(), k);
-                    }
-                });
-                ui.add(egui::DragValue::new(&mut self.song.bpm).range(60..=220).suffix(" bpm").speed(0.5));
-            });
+            if !narrow {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.song_controls(ui));
+            }
         });
+        if narrow {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.song_controls(ui));
+            });
+        }
         if !self.song.prompt.is_empty() {
             ui.add(egui::Label::new(RichText::new(&self.song.prompt).color(FADED)).truncate());
         }
@@ -1784,6 +1843,14 @@ impl App {
             }
             if toggle(ui, self.looping, "Loop section").clicked() {
                 self.looping = !self.looping;
+                let starts = self.song.starts();
+                let inside = starts.get(self.selected).zip(self.song.sections.get(self.selected)).is_some_and(|(b, s)| {
+                    let at = self.step_now() / 16.0;
+                    at >= *b as f64 && at < (b + s.bars()) as f64
+                });
+                if self.looping && !inside {
+                    self.seek_section(self.selected, 0.0);
+                }
             }
             let secs = self.player.frame() as f32 / RATE as f32;
             let clock = |s: f32| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
@@ -1883,9 +1950,7 @@ impl App {
     fn upkeep(&mut self, ctx: &egui::Context) {
         if self.version == 0 {
             self.render_now(ctx);
-            if self.settings.autostart && !self.settings.gguf.is_empty() && llm::find(&self.settings.server, "").is_none() {
-                self.start_server();
-            }
+            self.autostart = self.settings.autostart && !self.settings.gguf.trim().is_empty();
         }
         if let Some(why) = self.started.as_mut().and_then(Started::died) {
             self.started = None;
@@ -1969,17 +2034,38 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("top").frame(edge(GROUND)).show(ctx, |ui| self.header(ui));
         egui::TopBottomPanel::bottom("bottom").frame(edge(PANEL)).show(ctx, |ui| self.transport(ui));
         egui::SidePanel::left("left").frame(edge(GROUND)).resizable(false).exact_width(262.0).show(ctx, |ui| self.writer(ui));
-        egui::SidePanel::right("right").frame(edge(GROUND)).resizable(false).exact_width(276.0).show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| self.mixer(ui));
+        egui::SidePanel::right("right").frame(edge(GROUND)).resizable(false).exact_width(278.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                ui.set_max_width(ui.available_width() - 10.0);
+                self.mixer(ui)
+            });
         });
         egui::CentralPanel::default().frame(edge(GROUND)).show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_max_width(ui.available_width() - 8.0); // room for the scroll bar
+            // The song on top and the section below scroll separately, so a long
+            // song never pushes the editor out of the window.
+            const BAR: f32 = 10.0; // room for the scroll bars
+            let inner = ui.available_width() - BAR;
+            ui.scope(|ui| {
+                ui.set_max_width(inner);
                 self.song_details(ui);
-                ui.add_space(4.0);
+            });
+            // whole rows, plus a peek at the next one
+            let rows = (ui.available_height() * 0.42 / 118.0).floor().max(1.0);
+            let share = rows * 118.0 + 6.0;
+            let mut song = egui::ScrollArea::vertical().id_salt("song").max_height(share).auto_shrink([false, true]);
+            if std::mem::take(&mut self.fresh) {
+                song = song.vertical_scroll_offset(0.0);
+            }
+            song.show(ui, |ui| {
+                ui.set_max_width(inner);
                 self.cloth(ui);
-                ui.add_space(6.0);
+            });
+            ui.scope(|ui| {
+                ui.set_max_width(inner);
                 self.request_bar(ui);
+            });
+            egui::ScrollArea::vertical().id_salt("section").auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(inner);
                 self.section_editor(ui);
             });
         });
@@ -1988,6 +2074,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.save();
+        self.settings.last = self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let _ = self.settings.save();
     }
 }
