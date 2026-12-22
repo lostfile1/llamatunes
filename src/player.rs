@@ -95,7 +95,7 @@ fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
                 }
                 pos += ratio;
                 if to > from && pos >= to {
-                    pos = from + (pos - to);
+                    pos = from + (pos - to) % (to - from);
                 }
             }
             // if the window moved the playhead meanwhile, let it win

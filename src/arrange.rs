@@ -372,7 +372,7 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
             for s in 0..STEPS {
                 let accent = [1.0, 0.55, 0.8, 0.55][s % 4];
                 if role == Role::Build {
-                    let every = [4, 2, 1, 1][bar.min(3)];
+                    let every = [4, 2, 1, 1][(bar * 4 / bars).min(3)];
                     let grow = 0.35 + 0.6 * (b + s) as f32 / (bars * STEPS) as f32;
                     let stop = bar + 1 == bars && s >= 12;
                     if s % every == 0 && !stop {
@@ -393,7 +393,7 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
                 }
                 let (k, sn, h) = match role {
                     Role::Intro => (bar >= bars / 2, false, true),
-                    Role::Outro => (bar < 2, bar < 2, true),
+                    Role::Outro => (bar < bars / 2, bar < bars / 2, true),
                     _ => (true, true, true),
                 };
                 if k && on(&part.kick, s) {
@@ -452,7 +452,7 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
             let chord = chord_at(bar);
             let plays = match role {
                 Role::Intro | Role::Build => false,
-                Role::Outro => bar < 2,
+                Role::Outro => bar < bars / 2,
                 _ => true,
             };
             if !plays {
@@ -519,11 +519,11 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
             let (plays, vel) = match role {
                 Role::Intro => (true, 0.6),
                 Role::Verse => (verses > 1 && bar % 2 == 1 || bar % 4 == 3, 0.45),
-                Role::Build => (bar >= 2, 0.5),
+                Role::Build => (bar >= bars / 2, 0.5),
                 Role::Chorus => (true, 0.6),
                 Role::Drop => (true, 1.0),
                 Role::Bridge => (true, 0.6),
-                Role::Outro => (true, 0.6 - 0.1 * bar as f32),
+                Role::Outro => (true, 0.6 - 0.4 * bar as f32 / bars as f32),
             };
             if !plays {
                 continue;

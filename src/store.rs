@@ -19,6 +19,8 @@ pub struct Settings {
     pub autostart: bool,
     pub export_dir: String,
     pub length: usize,
+    /// The song that was open last.
+    pub last: String,
 }
 
 impl Default for Settings {
@@ -31,6 +33,7 @@ impl Default for Settings {
             autostart: false,
             export_dir: home().join("Music").join("LlamaTunes").display().to_string(),
             length: 1,
+            last: String::new(),
         }
     }
 }
@@ -118,7 +121,12 @@ pub fn new_path(song: &Song) -> PathBuf {
 }
 
 pub fn save_song(path: &Path, song: &Song) -> Result<(), String> {
-    write(path, song.to_json().as_bytes())
+    let text = song.to_json();
+    // leave unchanged files alone, so looking at a song doesn't reorder the list
+    if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
+    write(path, text.as_bytes())
 }
 
 /// Removed songs go to a `removed` folder rather than being erased.

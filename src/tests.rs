@@ -207,3 +207,22 @@ fn glitchify_respects_locks_and_repeats() {
     c.glitchify(6);
     assert_ne!(b, c);
 }
+
+#[test]
+fn longer_sections_keep_their_shape() {
+    for bars in LENGTHS {
+        let mut s = Song::demo();
+        for x in &mut s.sections {
+            x.length = Some(bars);
+        }
+        s.sections.push(Section::new(Role::Build));
+        s.sections.last_mut().unwrap().length = Some(bars);
+        s.sanitize();
+        let sc = arrange(&s, &Zack::new());
+        assert_eq!(sc.steps, s.bars() * STEPS);
+        for n in sc.bass.iter().chain(&sc.chords).chain(&sc.lead) {
+            assert!(n.vel > 0.0 && n.vel <= 1.0, "{bars} bars: velocity {}", n.vel);
+        }
+        assert!(sc.drums.iter().all(|h| h.vel > 0.0 && h.at < sc.steps));
+    }
+}
