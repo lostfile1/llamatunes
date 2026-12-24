@@ -3,7 +3,7 @@
 //! llama.cpp enforces token by token, so even a small model can't go off
 //! the rails. Any other server with an OpenAI-style API works too.
 
-use crate::edit::{advice, refuse_silence, right_way, Plan, FIELDS, SOUNDS};
+use crate::edit::{advice, refuse_silence, right_way, Place, Plan, FIELDS, SOUNDS};
 use crate::song::*;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
@@ -324,6 +324,8 @@ How the form works:
 - Chords are four scale degrees, one per bar, such as [1,6,3,7] or [6,7,1,5] or [1,4,6,5].
 - Melody is 8 scale degrees that the singer follows across one line. Move mostly in small steps, with one leap. \
 The chorus melody sits higher than the verse melody.
+- Melody2 is the answer to melody: the singer follows it on every second line. Give it a clearly different shape, \
+and let it end nearer to 1.
 - grit is distortion, from 0 clean to 10 destroyed.
 
 Genre guide:
@@ -368,7 +370,7 @@ fn blank(name: &str) -> Value {
         "scale" => one_of(&SCALES.iter().map(|s| s.0).collect::<Vec<_>>()),
         "delivery" => one_of(DELIVERIES),
         "chords" => degrees(4, 7),
-        "melody" => degrees(8, 9),
+        "melody" | "melody2" => degrees(8, 9),
         "kick" | "snare" | "hat" => json!({"type": "string", "pattern": "^[x.]{16}$"}),
         _ => json!({"type": "string", "pattern": "^[1-9.]{16}$"}),
     }
@@ -501,7 +503,8 @@ Characters 1, 5, 9 and 13 are the main beats.
 - Bass digits are scale degrees counted from the chord root: 1 root, 3 third, 5 fifth, 8 octave. . is silence.
 - Lead digits are scale degrees of the key, 1 to 9. . is silence.
 - Chords are four scale degrees from 1 to 7, one per bar.
-- Melody is 8 scale degrees from 1 to 9 that the singer follows. Higher numbers are higher notes.
+- Melody is 8 scale degrees from 1 to 9 that the singer follows. Higher numbers are higher notes. Melody2 is the \
+same for every second line, and answers it.
 - grit is distortion, from 0 clean to 10 destroyed.
 - Lyrics are short original lines of 5 to 9 syllables in plain English. Line 2 rhymes with line 4.";
 
@@ -682,6 +685,108 @@ pub fn rewrite_section(ask: &mut Ask, song: &Song, index: usize, seed: u64) -> R
     let v = chat(ask, WORDS, &user, &schema, 1.0, seed)?;
     let lines = read_lines(&v["lines"]);
     if lines.is_empty() { Err("The model didn't write any lines. Try again.".into()) } else { Ok(lines) }
+}
+
+// ---------------------------------------------------------------- several to choose from
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Tune,
+    Words,
+    Pattern,
+}
+
+/// Small models asked for the same thing three times give much the same
+/// answer three times, so each idea gets a direction of its own.
+fn direction(kind: Kind, n: usize) -> &'static str {
+    let all: [&str; 6] = match kind {
+        Kind::Tune => [
+            "Start low and climb to the highest note near the end.",
+            "Open on a high note and fall in steps.",
+            "Hammer one note, then leap away from it.",
+            "Rock back and forth between two notes, then break the pattern.",
+            "Make an arch: up to the middle, then back down.",
+            "Use wide jumps, like a siren.",
+        ],
+        Kind::Words => [
+            "Build it around one odd object.",
+            "Talk straight to someone. Say you.",
+            "Make it funny.",
+            "Make it a dare or a threat.",
+            "Describe a place at night.",
+            "Make it sad and very simple.",
+        ],
+        Kind::Pattern => [
+            "Leave lots of space. Few notes, big gaps.",
+            "Make it busy and driving.",
+            "Put most hits off the beat.",
+            "Make it dark and heavy, with low notes.",
+            "Make it bouncy and bright.",
+            "Make it feel half as fast, with the snare only on step 9.",
+        ],
+    };
+    all[n % all.len()]
+}
+
+/// One alternative for a section: the song with only that part replaced.
+/// `earlier` holds the ideas already made, so this one can steer clear.
+pub fn idea(ask: &mut Ask, song: &Song, index: usize, kind: Kind, earlier: &[Song], seed: u64) -> Result<Song, String> {
+    let role = song.sections[index].role;
+    let way = direction(kind, (seed % 6) as usize + earlier.len());
+    if kind == Kind::Words {
+        let used: String = earlier.iter().map(|s| format!("{}\n\n", s.sections[index].lyrics.join("\n"))).collect();
+        let mut from = song.clone();
+        from.prompt = format!("{}\nDirection for this one: {way}", song.prompt);
+        if !used.is_empty() {
+            from.prompt += &format!("\nAlready written, so don't repeat any of it:\n{used}");
+        }
+        let lines = rewrite_section(ask, &from, index, seed + earlier.len() as u64)?;
+        let mut s = song.clone();
+        s.set_lyrics(index, lines);
+        s.sanitize();
+        return Ok(s);
+    }
+    let place = if song.sections[index].own.is_some() { Place::Sections(vec![index]) } else { Place::Shared(role.part()) };
+    let fields: Vec<&'static str> = FIELDS
+        .iter()
+        .filter(|(f, lane)| !song.locks[*lane] && (kind == Kind::Pattern || f.starts_with("melody")))
+        .map(|f| f.0)
+        .collect();
+    if fields.is_empty() {
+        return Err("That part is locked. Unlock it to get ideas.".into());
+    }
+    let name = role.name().to_string();
+    let plan = Plan { places: vec![(name.clone(), place.clone())], fields: fields.clone(), ..Plan::default() };
+    let schema = json!({"type": "object", "properties": {"patterns": object([(name.clone(), pattern_schema(&fields))].into_iter().collect())},
+                        "required": ["patterns"], "additionalProperties": false});
+    let taken: String = std::iter::once(song).chain(earlier).map(|s| format!("{}\n", s.current(&place, &fields))).collect();
+    let chords = &song.part_of(index).chords;
+    let user = format!(
+        "{}\nTitle: {}\nThe song is {} bpm in {} {}. This is for the {name}, over the chords {chords:?}.\nWords:\n{}\n\n\
+         These versions exist already:\n{taken}\nWrite a new version that is clearly different from all of them. {way}",
+        request(&song.prompt, ""),
+        song.title,
+        song.bpm,
+        song.key,
+        song.scale,
+        song.sections[index].lyrics.join("\n"),
+    );
+    let mut best = None;
+    for turn in 0..2u64 {
+        let mut reply = chat(ask, CHANGE, &user, &schema, 1.0, seed + earlier.len() as u64 * 10 + turn)?;
+        refuse_silence("", &mut reply);
+        let mut s = song.clone();
+        s.apply(&plan, &reply);
+        let p = s.part_of(index);
+        let notes: std::collections::BTreeSet<i32> = p.melody.iter().copied().collect();
+        let flat = !song.locks[0] && notes.len() < 3;
+        let same = std::iter::once(song).chain(earlier).any(|e| e.part_of(index) == p);
+        best = Some(s);
+        if !flat && !same {
+            break; // otherwise one more try
+        }
+    }
+    Ok(best.expect("tried at least once"))
 }
 
 #[cfg(test)]

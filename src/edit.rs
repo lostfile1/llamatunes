@@ -7,8 +7,8 @@ use crate::song::*;
 use serde_json::Value;
 
 /// Pattern fields and the lane each belongs to.
-pub const FIELDS: [(&str, usize); 7] =
-    [("chords", 3), ("melody", 0), ("kick", 1), ("snare", 1), ("hat", 1), ("bass", 2), ("lead", 4)];
+pub const FIELDS: [(&str, usize); 8] =
+    [("chords", 3), ("melody", 0), ("melody2", 0), ("kick", 1), ("snare", 1), ("hat", 1), ("bass", 2), ("lead", 4)];
 
 /// The sound setting of each lane, by its name in the model's form.
 pub const SOUNDS: [(&str, &[&str]); 5] =
@@ -49,6 +49,11 @@ pub struct Plan {
     pub chop: Vec<usize>,
     /// (lane, factor)
     pub volume: Vec<(usize, f32)>,
+}
+
+/// A field's name for people.
+pub fn field_name(f: &str) -> String {
+    if f == "melody2" { "second tune".into() } else { f.into() }
 }
 
 pub fn list(items: &[String]) -> String {
@@ -247,7 +252,7 @@ pub fn plan(text: &str, song: &Song, selected: usize, reach: Reach) -> Result<Pl
     let mut lanes = [false; 5];
     let mut fields: Vec<&'static str> = Vec::new();
     for (any, lane, f) in [
-        (&["melody", "melodies", "tune", "vocal", "vocals", "singing", "singer", "sing", "voice", "zack"][..], 0, &["melody"][..]),
+        (&["melody", "melodies", "tune", "vocal", "vocals", "singing", "singer", "sing", "voice", "zack"][..], 0, &["melody", "melody2"][..]),
         (&["drum", "drums", "beat", "beats", "percussion", "rhythm", "kit"], 1, &["kick", "snare", "hat"]),
         (&["kick", "kicks"], 1, &["kick"]),
         (&["snare", "snares", "clap", "claps"], 1, &["snare"]),
@@ -481,7 +486,7 @@ pub fn refuse_silence(text: &str, reply: &mut Value) {
 pub fn right_way(text: &str, before: &Song, after: &Song, plan: &Plan) -> bool {
     let words = text.to_lowercase();
     let count = |s: &Song| -> usize { plan.places.iter().map(|(_, p)| hits(s.part_at(p), &plan.fields)).sum() };
-    let patterns = plan.fields.iter().any(|f| !["chords", "melody"].contains(f));
+    let patterns = plan.fields.iter().any(|f| !["chords", "melody", "melody2"].contains(f));
     if before == after {
         return false;
     }
@@ -709,7 +714,7 @@ pub fn describe(before: &Song, after: &Song) -> Option<String> {
     let mut groups: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
     for i in 0..after.sections.len().min(before.sections.len()) {
         let (a, b) = (before.part_of(i), after.part_of(i));
-        let mut what: Vec<String> = FIELDS.iter().filter(|f| a.field(f.0) != b.field(f.0)).map(|f| f.0.to_string()).collect();
+        let mut what: Vec<String> = FIELDS.iter().filter(|f| a.field(f.0) != b.field(f.0)).map(|f| field_name(f.0)).collect();
         if before.sections[i].lyrics != after.sections[i].lyrics {
             what.push("words".into());
         }
@@ -779,7 +784,7 @@ mod tests {
         assert_eq!(go("make the drop crazier").places, vec![("drop".into(), Place::Sections(vec![5]))]);
         assert_eq!(go("drop the bass out").places.len(), 2, "a verb, and the demo has no bridge");
         assert_eq!(go("simpler chords in this section").places[0].1, Place::Sections(vec![1]));
-        assert_eq!(go("make the second verse darker").fields.len(), 7);
+        assert_eq!(go("make the second verse darker").fields.len(), 8);
         assert!(go("darker").settings.contains(&"scale"));
         assert!(plan("darker bridge", &Song::demo(), 0, Reach::Text).unwrap_err().contains("no bridge"));
         assert!(plan("third verse sadder", &Song::demo(), 0, Reach::Text).unwrap_err().contains("only 2 verses"));

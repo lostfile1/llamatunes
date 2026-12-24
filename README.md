@@ -77,11 +77,21 @@ Vague requests are hit and miss with small models; naming the instrument helps.
 anything is locked, the key and tempo stay put too. **Rewrite these** and **New
 words** do the same for lyrics.
 
+**Pick from three.** Under a section's words, press **Tunes**, **Words** or
+**Patterns** and the AI writes three versions of that section, each pushed in a
+different direction. Click one to hear it on a loop; you can listen to the first
+while the others are being written. Keep one, keep the original, or ask for three
+more. Nothing changes until you keep one.
+
 **The grid.** Drag to paint drums, Shift-click a drum for a fast roll of 2, 3 or
 4, right-click to clear. Bass and lead go up a note per click and down with
 Shift. Click a row's name to shift, reverse, repeat, double or mutate it. **Copy**
 and **Paste** move a whole pattern between sections, and a section can be 2, 4, 8
 or 16 bars long. While the song is stopped, you hear each sound as you pick it.
+
+**Two tunes.** Each pattern has a second tune, which Zack sings on every other
+line. Drag to redraw either one, or click its name to flip, reverse, raise or
+lower it. Remove the second and every line uses the first.
 
 **Undo** (Ctrl+Z) and **Redo** (Ctrl+Shift+Z) step through all of it, until you
 open another song or quit. To try something risky, right-click a song in the

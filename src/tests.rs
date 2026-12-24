@@ -226,3 +226,22 @@ fn longer_sections_keep_their_shape() {
         assert!(sc.drums.iter().all(|h| h.vel > 0.0 && h.at < sc.steps));
     }
 }
+
+#[test]
+fn second_tune_only_changes_every_other_line() {
+    let mut s = Song::demo();
+    let pitches = |s: &Song| -> Vec<Vec<i32>> {
+        arrange(s, &Zack::new()).vocals.iter().take(8).map(|l| l.syllables.iter().map(|x| x.midi).collect()).collect()
+    };
+    let before = pitches(&s);
+    assert!(!s.to_json().contains("melody2"), "songs without one are saved as they always were");
+    for p in &mut s.parts {
+        p.melody2 = vec![8, 8, 7, 6, 5, 4, 3, 1];
+    }
+    s.sanitize();
+    let after = pitches(&s);
+    for i in 0..8 {
+        assert_eq!(before[i] == after[i], i % 2 == 0, "line {i}");
+    }
+    assert_eq!(Song::load(&s.to_json()).unwrap(), s);
+}

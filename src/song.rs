@@ -126,6 +126,9 @@ pub struct Part {
     pub lead: String,
     /// The shape of the sung line, as scale degrees.
     pub melody: Vec<i32>,
+    /// A second shape for every other line. Empty means they all use `melody`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub melody2: Vec<i32>,
 }
 
 impl Default for Part {
@@ -138,6 +141,7 @@ impl Default for Part {
             bass: "1..1..1.1..1..8.".into(),
             lead: "5..3..1...3..5..".into(),
             melody: vec![1, 3, 5, 5, 6, 5, 3, 1],
+            melody2: Vec::new(),
         }
     }
 }
@@ -148,6 +152,7 @@ impl Part {
         match name {
             "chords" => Value::from(self.chords.clone()),
             "melody" => Value::from(self.melody.clone()),
+            "melody2" => Value::from(self.melody2.clone()),
             "kick" => Value::from(self.kick.as_str()),
             "snare" => Value::from(self.snare.as_str()),
             "hat" => Value::from(self.hat.as_str()),
@@ -172,6 +177,7 @@ impl Part {
         match name {
             "chords" => numbers(&mut self.chords),
             "melody" => numbers(&mut self.melody),
+            "melody2" => numbers(&mut self.melody2),
             "kick" => text(&mut self.kick),
             "snare" => text(&mut self.snare),
             "hat" => text(&mut self.hat),
@@ -193,7 +199,8 @@ impl Part {
             self.chords.push(self.chords[i]);
         }
         self.melody.truncate(16);
-        for m in &mut self.melody {
+        self.melody2.truncate(16);
+        for m in self.melody.iter_mut().chain(&mut self.melody2) {
             *m = (*m).clamp(-3, 12);
         }
         if self.melody.is_empty() {
