@@ -594,7 +594,7 @@ pub fn arrange(song: &Song, zack: &Zack) -> Score {
             for (i, b) in bare.iter().enumerate() {
                 let s = spots[i];
                 let chord = chord_at((slot * width + s) / STEPS);
-                let mel = &part.melody;
+                let mel = if n % 2 == 1 && !part.melody2.is_empty() { &part.melody2 } else { &part.melody };
                 let final_one = i + 1 == bare.len();
                 let mut d = if song.vocal.delivery == "chant" {
                     if final_one { mel[mel.len() - 1].clamp(mel[0] - 2, mel[0] + 2) } else { mel[0] }
